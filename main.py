@@ -19,7 +19,11 @@ import tkinter as tk
 import traceback
 from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 
+import numpy as np
+
+import desktop
 import fx
+import metronome
 import midi
 import plugindb
 import tape
@@ -66,6 +70,9 @@ def fmt_time(sec):
 
 def db_text(db):
     return "-∞" if db <= -60 else f"{db:+.1f}"
+
+
+DESKTOP_OPTS = [("Desktop", (0, 1)), ("Desktop L", (0,)), ("Desktop R", (1,))]
 
 
 def input_options(nin):
@@ -541,8 +548,12 @@ class Strip(tk.Frame):
 
     def _input_changed(self, _e=None):
         tr = self.tr
-        if self.in_var.get() == "MIDI":
+        sel = self.in_var.get()
+        if sel == "MIDI":
             tr.source = "midi"
+        elif sel in dict(DESKTOP_OPTS):
+            tr.source = "desktop"
+            tr.inputs = dict(DESKTOP_OPTS)[sel]
         else:
             tr.source = "audio"
             for label, chans in self.in_opts:
@@ -570,6 +581,10 @@ class Strip(tk.Frame):
                 self.app.flash_status("Load an instrument on this MIDI track first (the ♪ slot).")
                 self.app.choose_vst3(self.inst_btn)
                 return
+        elif tr.source == "desktop":
+            if not desktop.available():
+                messagebox.showwarning(APP, "Desktop audio capture is not available (the soundcard package is missing).")
+                return
         elif self.app.engine.nin == 0:
             messagebox.showwarning(APP, "No audio input is active.\nPick an input device in Audio → Audio settings,\n"
                                         "or set the track's input to MIDI to record an instrument.")
@@ -593,10 +608,14 @@ class Strip(tk.Frame):
 
     def set_inputs(self, nin):
         self.in_opts = input_options(nin)
-        self.inp["values"] = [lab for lab, _ in self.in_opts] + ["MIDI"]
+        self.inp["values"] = [lab for lab, _ in self.in_opts] + ["MIDI"] + [lab for lab, _ in DESKTOP_OPTS]
         self._show_inst()
         if self.tr.source == "midi":
             self.in_var.set("MIDI")
+            return
+        if self.tr.source == "desktop":
+            cur = tuple(self.tr.inputs)
+            self.in_var.set(next((lab for lab, ch in DESKTOP_OPTS if ch == cur), "Desktop"))
             return
         if not self.in_opts:
             self.in_var.set("—")
@@ -1038,6 +1057,7 @@ class App:
         self.cfg = self._load_cfg()
         self.engine.pre_enabled = bool(self.cfg.get("pre_slots", False))
         self.engine.auto_bypass = bool(self.cfg.get("auto_bypass", True))
+        self._apply_metro_defaults()
         set_accent_colors(self.cfg.get("accent", C["amber"]))
         self.plugdb = plugindb.PluginDB(os.path.splitext(CONFIG_PATH)[0] + "_plugins.json", fx.default_vst3_dirs())
         self.scan_state = None
@@ -1048,6 +1068,7 @@ class App:
         self._last_status = 0
         self._ui_cache = {}
         self.midi_in = None
+        self._taps = []
         self._eco_plugins = False
         self._eco_check = None
         global UI
@@ -1311,6 +1332,14 @@ class App:
         self.loop_btn.pack(side="left", padx=(10, 2))
         self.click_btn = Btn(loc2, "CLICK", self.toggle_metro, font=small)
         self.click_btn.pack(side="left", padx=2)
+        self.metro_var = tk.StringVar(value=e.metro_sound)
+        mcb = ttk.Combobox(loc2, textvariable=self.metro_var, values=metronome.SOUNDS, width=9, state="readonly",
+                           style="N.TCombobox", font=(FONT, 8))
+        mcb.pack(side="left", padx=2)
+        mcb.bind("<<ComboboxSelected>>", self._metro_sound)
+        self.metro_knob = Knob(loc2, None, -40, 6, e.metro_db, -10.0, size=24,
+                               fmt=lambda v: f"{v:+.0f} dB", command=self._metro_vol)
+        self.metro_knob.pack(side="left", padx=(2, 6))
         self.bpm_var = tk.StringVar(value=f"{e.bpm:g}")
         sp = tk.Spinbox(loc2, from_=30, to=300, increment=1, textvariable=self.bpm_var, width=4,
                         bg=C["black"], fg=C["text"], buttonbackground=C["panel2"], relief="flat",
@@ -1319,6 +1348,7 @@ class App:
         sp.bind("<Return>", lambda ev: (self._bpm(), self.root.focus_set()))
         sp.bind("<FocusOut>", lambda ev: self._bpm())
         tk.Label(loc2, text="BPM", bg=C["panel"], fg=C["dim"], font=small).pack(side="left")
+        Btn(loc2, "TAP", self.tap_tempo, font=small).pack(side="left", padx=(6, 2))
 
         # --- mixer
         mix = tk.Frame(self.root, bg=C["bg"])
@@ -1419,6 +1449,8 @@ class App:
         r.bind("<Right>", guard(lambda: self.wind(1)))
         r.bind("<l>", guard(self.toggle_loop))
         r.bind("<c>", guard(self.toggle_metro))
+        r.bind("<t>", guard(self.tap_tempo))
+        r.bind("<T>", guard(self.tap_tempo))
         r.bind("<Control-z>", lambda ev: self.undo())
         r.bind("<Control-s>", lambda ev: self.save_session())
         r.bind("<Control-o>", lambda ev: self.open_session())
@@ -1568,6 +1600,30 @@ class App:
             if slow:
                 self.flash_status("ECO: bypassed while armed (they add latency): " + ", ".join(s.name for s in slow))
 
+    def _desktop_service(self):
+        """Captures the desktop audio only while a track that records it is armed."""
+        e = self.engine
+        need = any(t.armed and t.source == "desktop" for t in e.tracks)
+        d = e.desktop
+        if d is not None and (not need or d.sr != e.sr):
+            e.desktop = None
+            d.close()
+            d = None
+        if need and d is None and desktop.available():
+            e.desktop = desktop.DesktopCapture(e.sr, self.cfg.get("desktop_src"))
+            self.root.after(700, self._desktop_check)
+
+    def _desktop_check(self):
+        d = self.engine.desktop
+        if d is None:
+            return
+        if d.error:
+            self.engine.last_error = f"desktop audio: {d.error}"
+            messagebox.showwarning(APP, f"Could not capture the desktop audio:\n{d.error}")
+        else:
+            self.flash_status(f"Recording source: desktop audio from {d.name}. Tip: play 16Nøni through "
+                              "another device (or ASIO), or its own sound ends up in the recording too.")
+
     def _eco_slots(self, pre=True):
         e = self.engine
         for tr in e.tracks:
@@ -1608,6 +1664,49 @@ class App:
 
     def toggle_metro(self):
         self.engine.metro = not self.engine.metro
+
+    def _apply_metro_defaults(self):
+        e = self.engine
+        e.metro_sound = self.cfg.get("metro_sound", e.metro_sound)
+        e.metro_db = float(self.cfg.get("metro_db", e.metro_db))
+
+    def _metro_sound(self, _e=None):
+        e = self.engine
+        e.metro_sound = self.metro_var.get()
+        self.cfg["metro_sound"] = e.metro_sound
+        self._save_cfg()
+        e.dirty = True
+        self.root.focus_set()
+        if not e.metro or e.state != "play":  # let you hear it
+            self._preview_click()
+
+    def _metro_vol(self, v):
+        self.engine.metro_db = v
+        self.cfg["metro_db"] = v
+        self.engine.dirty = True
+        self._save_cfg()
+
+    def _preview_click(self):
+        """Plays one accented beat of the chosen sound through the output."""
+        e = self.engine
+        acc, _ = metronome.sounds(e.metro_sound, e.sr)
+        e.preview = (acc * np.float32(10 ** (e.metro_db / 20))).copy()
+
+    def tap_tempo(self):
+        """Tap at least twice in time: the tempo follows the last few taps."""
+        now = time.monotonic()
+        if self._taps and now - self._taps[-1] > 2.0:
+            self._taps = []
+        self._taps = (self._taps + [now])[-6:]
+        if len(self._taps) < 2:
+            self.flash_status("TAP: keep tapping in time (T on the keyboard works too)…")
+            return
+        gaps = np.diff(self._taps)
+        bpm = min(300.0, max(30.0, 60.0 / float(np.median(gaps))))
+        self.engine.bpm = round(bpm, 1)
+        self.bpm_var.set(f"{self.engine.bpm:g}")
+        self.engine.dirty = True
+        self.flash_status(f"Tempo {self.engine.bpm:g} BPM ({len(self._taps)} taps)")
 
     def undo(self):
         if self.engine.recording:
@@ -2039,6 +2138,7 @@ class App:
             return
         self._close_all_editors()
         self.engine.reset()
+        self._apply_metro_defaults()
         self.session_path = None
         self.refresh_controls()
 
@@ -2069,20 +2169,40 @@ class App:
         if warns:
             messagebox.showwarning(APP, "Some items could not be loaded:\n" + "\n".join(warns))
 
+    @staticmethod
+    def _session_target(p):
+        """Studio One layout: <where>/<Name>/<Name>.16n, with the audio in <Name>/Tracks."""
+        p = os.path.abspath(p)
+        name = os.path.splitext(os.path.basename(p))[0]
+        parent = os.path.dirname(p)
+        if os.path.basename(parent).lower() == name.lower():
+            return p  # already inside its own folder
+        return os.path.join(parent, name, name + SESSION_EXT)
+
     def save_session(self, save_as=False):
         p = self.session_path
         if save_as or not p:
-            p = filedialog.asksaveasfilename(title="Save session", defaultextension=SESSION_EXT,
+            p = filedialog.asksaveasfilename(title="Save session (a folder with this name is created)",
+                                             defaultextension=SESSION_EXT,
                                              filetypes=[("16Nøni session", f"*{SESSION_EXT}")])
             if not p:
                 return False
+            target = self._session_target(p)
+            if target != os.path.abspath(p) and os.path.exists(target):
+                if not messagebox.askyesno(APP, f"{target} already exists.\nReplace it?"):
+                    return False
+        else:
+            target = self._session_target(p)  # sessions saved by older versions move to the new layout
         try:
-            self.engine.save_session(p)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            self.engine.save_session(target)
         except Exception as ex:
             messagebox.showerror(APP, f"Saving failed:\n{ex}")
             return False
-        self.session_path = p
-        self.flash_status(f"Session saved: {p}  (audio in the {os.path.splitext(os.path.basename(p))[0]}_tracks folder)")
+        moved = self.session_path is not None and os.path.abspath(self.session_path) != target
+        self.session_path = target
+        self.flash_status(("Session saved in its own folder: " if moved else "Session saved: ")
+                          + f"{target}  (audio in Tracks)")
         return True
 
     def refresh_controls(self):
@@ -2094,6 +2214,8 @@ class App:
         e.apply_tape_params()
         self.m_fader.set(e.master_db)
         self.bpm_var.set(f"{e.bpm:g}")
+        self.metro_var.set(e.metro_sound)
+        self.metro_knob.set(e.metro_db)
         inv = {v: k for k, v in self.mon_map.items()}
         self.mon_var.set(inv.get(e.monitor, "Auto"))
         self._eco_plugins = False  # a new set of plug-ins: re-apply ECO if needed
@@ -2151,8 +2273,17 @@ class App:
         cur_midi = self.cfg.get("midi_in", "all")
         midi_var = tk.StringVar(value={"all": "All MIDI inputs", "none": "(none)"}.get(cur_midi, cur_midi))
         ttk.Combobox(win, textvariable=midi_var, values=midi_opts, state="readonly", width=44).grid(row=7, column=1, **pad)
+        lab(8, "Desktop audio from")
+        desk_srcs = desktop.list_sources()
+        default_lbl = f"Windows default output ({desktop.default_name()})" if desktop.available() else "(not available)"
+        desk_map = {default_lbl: None}
+        desk_map.update({name: did for did, name in desk_srcs})
+        cur_desk = self.cfg.get("desktop_src")
+        desk_var = tk.StringVar(value=next((k for k, v in desk_map.items() if v == cur_desk), default_lbl))
+        ttk.Combobox(win, textvariable=desk_var, values=list(desk_map), state="readonly", width=44).grid(
+            row=8, column=1, **pad)
         note = tk.Label(win, bg=C["panel"], fg=C["dim"], justify="left")
-        note.grid(row=8, column=0, columnspan=2, padx=10, pady=8, sticky="w")
+        note.grid(row=9, column=0, columnspan=2, padx=10, pady=8, sticky="w")
         in_map, out_map = {}, {}
 
         def fill(_e=None):
@@ -2222,7 +2353,10 @@ class App:
             mv = midi_var.get()
             new_midi = {"All MIDI inputs": "all", "(none)": "none"}.get(mv, mv)
             self.cfg.update(in_dev=in_dev, out_dev=out_dev, sr=sr, block=block, lat_extra_ms=e.lat_extra_ms,
-                            exclusive=excl, midi_in=new_midi)
+                            exclusive=excl, midi_in=new_midi, desktop_src=desk_map.get(desk_var.get()))
+            if e.desktop is not None:  # reopen on the newly chosen device
+                d, e.desktop = e.desktop, None
+                d.close()
             self._save_cfg()
             self._start_midi()
             self._inputs_changed()
@@ -2232,7 +2366,7 @@ class App:
                                          "faster or slower (like varispeed).")
 
         bf = tk.Frame(win, bg=C["panel"])
-        bf.grid(row=9, column=0, columnspan=2, pady=10)
+        bf.grid(row=10, column=0, columnspan=2, pady=10)
         Btn(bf, "Apply", apply).pack(side="left", padx=5)
         Btn(bf, "Cancel", win.destroy).pack(side="left", padx=5)
 
@@ -2363,6 +2497,7 @@ class App:
             self.click_btn.set_on(e.metro)
             self.b_eco.set_on(e.eco)
             self._eco_service()
+            self._desktop_service()
             put(self.a_btn, text=f"A {fmt_time(e.loc_a)}")
             put(self.b_btn, text=f"B {fmt_time(e.loc_b)}")
             if e.recording:
@@ -2417,6 +2552,8 @@ class App:
         self._close_all_editors()
         if self.midi_in is not None:
             self.midi_in.close()
+        if self.engine.desktop is not None:
+            self.engine.desktop.close()
         self.plugdb.save()
         try:
             self.mt.call(self.engine.close_stream)
