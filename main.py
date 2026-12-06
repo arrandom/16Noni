@@ -1066,6 +1066,7 @@ class App:
         self._fit_job = None
         self._last_status = 0
         self._ui_cache = {}
+        self._started = time.monotonic()
         self.midi_in = None
         self._taps = []
         self._eco_plugins = False
@@ -1376,8 +1377,6 @@ class App:
             self.master_fx_buttons.append(b)
         self.mono_btn = Btn(ms, "MONO", self.toggle_mono, font=(FONT, 8, "bold"), padx=4)
         self.mono_btn.pack(fill="x", padx=4, pady=(8, 0))
-        self.xrun_lbl = tk.Label(ms, text="", bg=C["panel"], fg=C["dim"], font=(FONT, 7))
-        self.xrun_lbl.pack(pady=(4, 0))
         # spacer sized at run time so the master fader starts at the same height as the tracks'
         self.m_spacer = tk.Frame(ms, bg=C["panel"], height=1)
         self.m_spacer.pack(fill="x")
@@ -1700,21 +1699,24 @@ class App:
         acc, _ = metronome.sounds(e.metro_sound, e.sr)
         e.preview = (acc * np.float32(10 ** (e.metro_db / 20))).copy()
 
+    TAPS_NEEDED = 4
+
     def tap_tempo(self):
-        """Tap at least twice in time: the tempo follows the last few taps."""
+        """Tap in time: from the 4th tap on, the tempo (whole BPM) follows the last taps."""
         now = time.monotonic()
         if self._taps and now - self._taps[-1] > 2.0:
             self._taps = []
-        self._taps = (self._taps + [now])[-6:]
-        if len(self._taps) < 2:
-            self.flash_status("TAP: keep tapping in time (T on the keyboard works too)…")
+        self._taps = (self._taps + [now])[-8:]
+        if len(self._taps) < self.TAPS_NEEDED:
+            self.flash_status(f"TAP {len(self._taps)}/{self.TAPS_NEEDED}: keep tapping in time "
+                              "(T on the keyboard works too)…")
             return
         gaps = np.diff(self._taps)
-        bpm = min(300.0, max(30.0, 60.0 / float(np.median(gaps))))
-        self.engine.bpm = round(bpm, 1)
-        self.bpm_var.set(f"{self.engine.bpm:g}")
+        bpm = int(round(min(300.0, max(30.0, 60.0 / float(np.median(gaps))))))
+        self.engine.bpm = float(bpm)
+        self.bpm_var.set(str(bpm))
         self.engine.dirty = True
-        self.flash_status(f"Tempo {self.engine.bpm:g} BPM ({len(self._taps)} taps)")
+        self.flash_status(f"Tempo {bpm} BPM ({len(self._taps)} taps)")
 
     def undo(self):
         if self.engine.recording:
@@ -2517,7 +2519,7 @@ class App:
                 put(self.state_lbl, text="◀◀ REW" if e.state == "rew" else "▶▶ FF", bg=C["amber"], fg=C["black"])
             else:
                 put(self.state_lbl, text="■ STOP", bg=C["panel2"], fg=C["dim"])
-            put(self.xrun_lbl, text=f"dropouts: {e.xruns}" if e.xruns else "")
+            self._dropout_note()
             self._keep_plugin_on_top()
             self._frame = getattr(self, "_frame", 0) + 1
             if self._frame % 8 == 0:
@@ -2540,6 +2542,26 @@ class App:
         # aim for ~30 fps, but never schedule back-to-back if a frame ran long
         spent = (time.perf_counter() - started) * 1000
         self.root.after(max(10, int(33 - spent)), self._tick)
+
+    def _dropout_note(self):
+        """A dropout shows up for a few seconds in the status line, then goes away
+        (at most every 10 s while they keep happening)."""
+        e = self.engine
+        seen = getattr(self, "_xruns_seen", 0)
+        if e.xruns < seen:  # stream reopened: counter restarted
+            seen = 0
+        if time.monotonic() - getattr(self, "_started", 0) < 5:  # the audio settling in at start-up
+            self._xruns_seen = e.xruns
+            return
+        if e.xruns > seen and time.monotonic() - getattr(self, "_xrun_note_t", -99) > 10:
+            self._xrun_note_t = time.monotonic()
+            self._xruns_seen = e.xruns
+            self._put(self.status, text=f"Audio dropout (the buffer ran out; {e.xruns} since the audio started). "
+                                        "If it happens often: a larger buffer in Audio settings, or ECO.",
+                      fg=C["dim"])
+            self._last_status = time.monotonic() + 4
+        elif e.xruns != seen:  # more within the 10 s: counted, not shown again
+            self._xruns_seen = e.xruns
 
     def _keep_plugin_on_top(self):
         """The open plug-in window floats above 16Nøni while 16Nøni is the active app,

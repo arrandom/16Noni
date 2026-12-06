@@ -55,7 +55,7 @@ a stereo WAV. (Stereo WAVs imported on a track are kept stereo too.)
 ## Metronome
 **CLICK** (or `C`) turns it on. Next to it: the sound (Beep, Click, Woodblock, Cowbell, Hi-hat,
 Rimshot — choosing one plays it once), its volume knob, the tempo and **TAP**: tap it (or `T`)
-in time at least twice and the tempo follows the last taps. The first beat of each bar is
+in time; from the fourth tap the tempo, a whole number of BPM, follows your last taps. The first beat of each bar is
 accented. The click goes straight to the output: it doesn't pass through the master (no
 inserts, fader or MONO) and doesn't show on the master meters. Sound and volume are kept with
 the session and remembered for new sessions.
@@ -128,6 +128,11 @@ custom colour.
 - **Age** is tape and head wear: treble loss from gap/spacing, head bump, slower tape.
 - **Damage** is worn oxide: level wander and soft dropouts that lose treble first (CHOW: degrade + chew).
 - Winding (← / →) speeds up gradually and settles at 20x; Stop brakes smoothly.
+
+## Dropouts
+If the audio buffer runs out (a crackle or a gap), a note appears for a few seconds in the
+grey status line at the bottom, with the count since the audio started. If it happens often,
+pick a larger buffer in Audio → Audio settings or use ECO while recording.
 
 ## Shortcuts
 | Key | Action |
