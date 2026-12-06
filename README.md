@@ -86,7 +86,9 @@ sit before the fader).
 - **Bypass plug-ins with no audio** (Options, on by default): a chain that gets no audio goes to
   sleep once its tail has died away (its slots show `◦`), and wakes up as soon as audio arrives.
 - Click a full slot to open its editor; right-click for bypass, replace and remove.
-- Drag a slot up or down to reorder the chain; drop it on another channel's slot to swap them.
+- **Drag and drop:** drag an effect to another slot of the same chain to move it there (if that
+  slot is full, the two swap places). Drop it on an empty slot of another track (or the master)
+  to put a copy there; on a full slot of another track, the two swap.
 - **Copy and paste:** right-click an effect → *Copy*, then right-click any other slot → *Paste*
   (a new copy with the same settings; instruments paste only into ♪ slots). To copy a whole
   chain, right-click a slot or the track number → *Copy inserts of Track N*, then *Paste inserts*
@@ -116,7 +118,7 @@ It also applies to the mixdown export while it is on, and is saved with the sess
 ## Look
 Options → Accent colour changes the accent (amber by default) everywhere, with presets or any
 custom colour.
-The channel strips share the window's width (faders and meters get a little thicker as they
+The channel strips and the master (as wide as a track) share the window's width (faders and meters get a little thicker as they
 widen), up to a maximum: on very large screens the mixer stays centred instead of stretching.
 
 ## Tape character

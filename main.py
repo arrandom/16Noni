@@ -344,8 +344,9 @@ class FxSlotButton(tk.Label):
     def highlight(self, on):
         if on:
             self.configure(bg=C["amber"], fg=C["black"])
-        self._shown = "hl" if on else None
-        if not on:
+            self._shown = "hl"
+        else:
+            self._shown = ("stale",)  # never equal to a real state: repaint whatever the slot holds
             self.refresh()
 
     def refresh(self):
@@ -1383,7 +1384,9 @@ class App:
             self.strips.append(s)
         inner.grid_rowconfigure(0, weight=1)
         ms = tk.Frame(inner, bg=C["panel"], highlightthickness=1, highlightbackground=C["amber"])
-        ms.grid(row=0, column=NUM_TRACKS, sticky="ns", padx=(8, 0))
+        inner.grid_columnconfigure(NUM_TRACKS, minsize=int(7 * UI))  # gap before the master
+        ms.grid(row=0, column=NUM_TRACKS + 1, sticky="nsew", padx=1)
+        inner.grid_columnconfigure(NUM_TRACKS + 1, weight=1, uniform="strip")  # as wide as a track
         self.master_strip = ms
         m_title = tk.Label(ms, text="MASTER", bg=C["panel2"], fg=C["amber"], font=(FONT, 10, "bold"))
         m_title.pack(fill="x")
@@ -1402,7 +1405,7 @@ class App:
         self.m_spacer = tk.Frame(ms, bg=C["panel"], height=1)
         self.m_spacer.pack(fill="x")
         mfm = tk.Frame(ms, bg=C["panel"])
-        mfm.pack(padx=8, pady=2)
+        mfm.pack(pady=2)
         self.m_fader = make_fader(mfm, self._master, length=150)
         self.m_fader.set(e.master_db)
         self.m_fader.pack(side="left")
@@ -1422,7 +1425,7 @@ class App:
     def _on_mix_resize(self, ev):
         # The strips share the window's width, up to STRIP_MAX each: past that, the mixer
         # stays centred. This is cheap, so it follows the window at once.
-        most = NUM_TRACKS * (int(self.STRIP_MAX * UI) + 2) + self.master_strip.winfo_reqwidth() + int(8 * UI)
+        most = (NUM_TRACKS + 1) * (int(self.STRIP_MAX * UI) + 2) + int(7 * UI)
         pad = max(0, (ev.width - most) // 2)
         if pad != getattr(self, "_mix_pad", 0):
             self._mix_pad = pad
@@ -1475,6 +1478,9 @@ class App:
         for s in self.strips:
             s.fader.configure(width=fw)
             s.meter.resize(s.meter.h, mw)
+        self.m_fader.configure(width=fw)
+        for m in self.m_meters:
+            m.resize(m.h, mw)
 
     def _keys(self):
         r = self.root
@@ -1849,12 +1855,13 @@ class App:
         m.add_command(label=label, state="normal" if clip is not None else "disabled",
                       command=lambda: self.paste_chain(slots, kind, owner))
 
-    def copy_fx(self, btn):
+    def copy_fx(self, btn, quiet=False):
         s = btn.slot
         if s is None:
             return
         self.clip_slot = s.to_dict()
-        self.flash_status(f"{s.name} copied: right-click another slot → Paste.")
+        if not quiet:
+            self.flash_status(f"{s.name} copied: right-click another slot → Paste.")
 
     def copy_chain(self, slots, kind, owner):
         what = "pre-record inserts" if kind == "pre" else "inserts"
@@ -1909,6 +1916,8 @@ class App:
         def done(out):
             if out and out[0] is not None:
                 self._place_fx(btn, out[0])
+                btn._shown = ("stale",)
+                btn.refresh()
                 self.flash_status(f"{out[0].name} pasted on {btn.owner}.")
 
         self._make_slots([c], done)
@@ -1939,7 +1948,7 @@ class App:
     def _refresh_slots(self):
         for btns in [s.fx_buttons + s.pre_buttons for s in self.strips] + [self.master_fx_buttons]:
             for bt in btns:
-                bt._shown = None
+                bt._shown = ("stale",)
                 bt.refresh()
 
     def _place_fx(self, btn, slot):
@@ -1974,33 +1983,42 @@ class App:
         w = self.root.winfo_containing(x, y)
         return w if type(w) is FxSlotButton else None
 
+    def _slot_buttons(self):
+        for s in self.strips:
+            yield from s.fx_buttons
+            yield from s.pre_buttons
+        yield from self.master_fx_buttons
+
     def drag_hover(self, src, x, y):
+        """Highlights the one slot the insert would land on (and nothing else)."""
         tgt = self._drop_target(x, y)
-        prev = getattr(self, "_hover", None)
-        if prev is not None and prev is not tgt:
-            prev.highlight(False)
-        if tgt is not None and tgt is not src:
+        if tgt is src:
+            tgt = None
+        for bt in self._slot_buttons():
+            if bt._shown == "hl" and bt is not tgt:
+                bt.highlight(False)
+        if tgt is not None and tgt._shown != "hl":
             tgt.highlight(True)
-            self._hover = tgt
-        else:
-            self._hover = None
+        self._hover = tgt
 
     def drag_drop(self, src, x, y):
-        """Same chain: move the insert there (the others shift). Other chain: swap the two slots."""
-        if getattr(self, "_hover", None) is not None:
-            self._hover.highlight(False)
-            self._hover = None
+        """Same chain: the insert moves there (swapping places with the one there, if any).
+        Empty slot of another chain: a copy goes there. Full slot of another chain: swap."""
+        self._hover = None
+        for bt in self._slot_buttons():
+            if bt._shown == "hl":
+                bt.highlight(False)
         tgt = self._drop_target(x, y)
-        if tgt is None or tgt is src:
+        if tgt is None or tgt is src or src.slot is None:
             return
         a, b = src.get_slots(), tgt.get_slots()
         i, j = src.i, tgt.i
+        if a is not b and b[j] is None:
+            self.copy_fx(src, quiet=True)
+            self.paste_fx(tgt)
+            return
         with self.engine.lock:
-            if a is b:
-                item = a.pop(i)
-                a.insert(j, item)
-            else:
-                a[i], b[j] = b[j], a[i]
+            a[i], b[j] = b[j], a[i]
         self.engine.dirty = True
         self._refresh_slots()
 
