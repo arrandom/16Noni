@@ -1,0 +1,122 @@
+# 16Nøni – tape multitrack recorder
+
+A 16-track recorder that behaves like a tape machine: destructive recording (punch in
+over the tape), a wind/rewind transport, tape character (saturation, wow, flutter, hiss,
+age, damage), varispeed, four insert slots per track and on the master, and a 16-channel mixer.
+
+## Running it
+- **App:** `dist\16Noni\16Noni.exe` (copy the whole `dist\16Noni` folder; Python is not needed).
+- **From source:** double-click `avvia.bat` (needs Python 3.10+).
+- **Rebuild the app:** `crea_exe.bat`.
+
+On first launch open **Audio → Audio settings** and pick **ASIO** with your interface
+for both input and output. Leave the buffer on *Auto* and set it in the driver's own
+control panel. Playback uses the interface's outputs 1–2.
+
+## Recording
+1. Pick the channel's input: `In 1`, `In 2`… or a pair such as `In 1+2` (both inputs summed onto one track).
+2. Press the channel's **● REC** to arm it.
+3. Press **●** in the transport (or `R`): the tape rolls and records on the armed tracks.
+   While playing, `R` punches in and out. Recording replaces what was on the tape;
+   `Ctrl+Z` undoes only the last take.
+
+Monitor **Auto**: you hear the input while stopped or recording, and the tape while playing.
+
+**Pre-record inserts** (Options → Pre-record inserts): two `PRE` slots under each track's input.
+They sit between the input and the tape, so their sound is recorded with the take — for
+example an amp simulator to record a DI electric guitar already amplified. You hear them
+while monitoring; the regular inserts below stay as mix effects on playback. Their latency
+is compensated in the recording position.
+
+**ECO** (next to the transport): for the lowest latency while recording.
+- During recording the whole tape simulation is off (saturation, wow, flutter, hiss, age,
+  damage, CHOW); it comes back as soon as recording stops. The state display shows `● ECO`.
+- As soon as a track is armed, the plug-ins on armed tracks and on the master switch to their
+  low-latency settings when they have them (low/zero-latency or live mode, look-ahead off,
+  oversampling off, minimum phase…). Plug-ins that still add delay are bypassed while armed.
+  Everything goes back as it was when you disarm or turn ECO off.
+- The plug-ins of muted tracks don't run (handy when you record on a muted track and listen
+  through your interface's direct monitoring). Pre-record inserts are never bypassed.
+
+## MIDI (instruments printed to tape)
+1. Set the track's input to **MIDI**: a **♪** slot appears under it. Click it to load a VST3
+   instrument (right-click: edit, bypass, replace, remove).
+2. Arm the track and record: you play the instrument from your MIDI keyboard and its sound is
+   recorded on the track as audio, like a synth recorded on a real tape machine.
+   No audio input is needed. The recording is placed by the output latency only (the
+   keyboard has no input latency).
+3. MIDI inputs: all of them by default; pick one in Audio → Audio settings.
+
+## Inserts (plug-ins)
+Each track and the master have four insert slots, processed top to bottom (on tracks they
+sit before the fader).
+- Click an empty slot to add a **built-in effect** (EQ, Compressor, Limiter, Noise Gate,
+  Reverb, Delay, Chorus, Phaser, Distortion, Bitcrush, High-pass, Low-pass, Gain) or a
+  **VST3 plug-in** from the plug-in browser (*Browse…* for plug-ins outside the standard folders).
+- **Plug-in browser:** search, and *Sort by* Flat (one list), Vendor, Category, Folder (where
+  it's installed) or User (your own folders), as expandable folders. Vendor and category are
+  read from each plug-in automatically (in the background the first time, about 20 s, then
+  cached; Audio → Rescan picks up new ones). Right-click a plug-in to add it to ★ Favorites,
+  change its category, vendor or type (effect/instrument), move it to one of your folders or
+  hide it; in User view you can also drag plug-ins onto folders. Effects and instruments are
+  listed separately.
+- **Bypass plug-ins with no audio** (Options, on by default): a chain that gets no audio goes to
+  sleep once its tail has died away (its slots show `◦`), and wakes up as soon as audio arrives.
+- Click a full slot to open its editor; right-click for bypass, replace and remove.
+- Drag a slot up or down to reorder the chain; drop it on another channel's slot to swap them.
+- Plug-ins and their settings are saved with the session.
+- VST3 windows open centred over 16Nøni and float above it while 16Nøni is the active app.
+  One at a time: opening another plug-in closes the previous window.
+
+## Latency
+- **Plug-in delay compensation:** plug-ins that report latency (linear-phase EQs, look-ahead
+  limiters…) are compensated automatically: the tape is read ahead by that amount, so every
+  track stays aligned. Master insert latency is added to the recording offset.
+- **Measure latency (Audio menu):** connect output 1 to an input with a cable and press Start.
+  16Nøni measures the real round trip to the sample and uses it for every overdub
+  (saved per device setup). Without it, the figure reported by the driver is used.
+- **Lowest latency:** ASIO with the smallest buffer that doesn't crackle (64–128); otherwise
+  WASAPI exclusive mode. Monitor **Direct** lets you listen through your interface's direct
+  monitoring (zero latency) while 16Nøni keeps the armed track quiet during recording.
+- 16Nøni opts out of Windows power throttling and uses 1 ms timers, so it keeps full speed
+  when another window is in front.
+
+## Look
+Options → Accent colour changes the accent (amber by default) everywhere, with presets or any
+custom colour.
+
+## Tape character
+- **Engine:** *Built-in (mix)* is 16Nøni's own model on the mix. *Built-in (per track)*
+  runs it on every track, like a real multitrack. *CHOW (mix)* and *CHOW (per track)* use
+  the CHOW Tape Model plug-in (if installed); per track uses about 0.3 ms of CPU per track per block.
+- **Per track:** the knobs control all the tracks, but each track has its own hidden values
+  that are slightly different (saturation, bias, age, damage, hiss ±10–25%), and its own
+  wow and flutter with different speeds and curves, as no two channels of a machine are
+  aligned alike. A knob at 0 stays at 0 on every track.
+- **Saturation** drives the tape harder (input gain into the tape, level kept steady at
+  –18 dBFS; louder parts compress and distort more, like real tape).
+- **Wow / Flutter** move the tape (in the mix modes all tracks together): slow drifting wow and
+  capstan flutter (9/18/27 Hz). Around 15% is subtle, 50% is clearly seasick.
+- **Hiss** is calibrated in dB: 2% ≈ –89 dBFS, 10% ≈ –77, 25% ≈ –64, 50% ≈ –50, 100% ≈ –29 dBFS
+  (per track: each track with audio adds its own hiss, about +3 dB in total with 16 tracks).
+- **Age** is tape and head wear: treble loss from gap/spacing, head bump, slower tape.
+- **Damage** is worn oxide: level wander and soft dropouts that lose treble first (CHOW: degrade + chew).
+- Winding (← / →) speeds up gradually and settles at 20x; Stop brakes smoothly.
+
+## Shortcuts
+| Key | Action |
+|---|---|
+| Space | Play / stop |
+| R | Record / punch |
+| ← / → | Rewind / fast forward |
+| Home | Return to zero |
+| L / C | Loop A–B / click |
+| Ctrl+S / Ctrl+O / Ctrl+E | Save / open / export mixdown |
+
+Knobs: drag up/down (Shift = fine), mouse wheel, double-click = default.
+Right-click a channel number to import a WAV, export the track or erase it.
+
+## Files
+- Session: `name.16n` plus a `name_tracks` folder with one 32-bit float WAV per track.
+- Export mixdown: 24-bit stereo WAV with tape character and inserts (whole tape or A–B only).
+- Export stems: one 24-bit WAV per recorded track (raw audio, no inserts).

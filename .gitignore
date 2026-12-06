@@ -1,0 +1,17 @@
+# build output
+build/
+dist/
+dist_new/
+build_new/
+*.spec
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# local files
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,3 @@
+numpy>=1.26
+sounddevice>=0.5
+pedalboard>=0.9

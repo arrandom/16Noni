@@ -1,0 +1,8 @@
+@echo off
+rem Builds the standalone app in dist\16Noni\16Noni.exe
+cd /d "%~dp0"
+python -m pip install -r requirements.txt pyinstaller
+python -m PyInstaller --noconfirm --windowed --name 16Noni --collect-all pedalboard --collect-data sounddevice main.py
+echo.
+echo Done: dist\16Noni\16Noni.exe
+pause
