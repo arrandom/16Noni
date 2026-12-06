@@ -173,18 +173,23 @@ class BuiltinTape:
 
 class TrackVariation:
     """Hidden, fixed per-track differences (like the channels of a real multitrack: no two
-    record/playback cards are aligned exactly alike). Multipliers keep 0 at 0."""
+    record/playback cards are aligned exactly alike). Each one is 2–10% away from the knob's
+    value, up or down; multipliers keep 0 at 0."""
 
     def __init__(self, idx, seed=1607):
         r = np.random.default_rng(seed * 100 + idx)
-        self.sat = r.uniform(0.88, 1.12)
-        self.age = r.uniform(0.85, 1.15)
-        self.damage = r.uniform(0.75, 1.25)
-        self.hiss = r.uniform(0.85, 1.15)
-        self.wow = r.uniform(0.85, 1.15)
-        self.flutter = r.uniform(0.8, 1.2)
-        self.bias = r.uniform(-0.02, 0.02)
-        self.rates = r.uniform(0.92, 1.08, 6)
+
+        def dev(size=None):
+            return 1.0 + r.choice([-1.0, 1.0], size) * r.uniform(0.02, 0.10, size)
+
+        self.sat = dev()
+        self.age = dev()
+        self.damage = dev()
+        self.hiss = dev()
+        self.wow = dev()
+        self.flutter = dev()
+        self.bias = 0.06 * (dev() - 1.0)   # asymmetry: the same 2–10% of the base bias
+        self.rates = dev(6)                # speeds of the wow/flutter components
         self.seed = seed * 100 + idx
 
 

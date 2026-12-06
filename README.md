@@ -39,9 +39,10 @@ is compensated in the recording position.
   through your interface's direct monitoring). Pre-record inserts are never bypassed.
 
 ## Desktop audio
-Set a track's input to **Desktop** (both channels mixed to mono), **Desktop L** or **Desktop R**
-to record what Windows is playing (a browser, a player, another program). Arm and record as
-usual: no audio interface input is needed.
+Set a track's input to **Desktop** to record what Windows is playing (a browser, a player,
+another program) in stereo. Arm and record as usual: no audio interface input is needed.
+The track becomes a stereo track: its PAN works as a balance, and it is saved and exported as
+a stereo WAV. (Stereo WAVs imported on a track are kept stereo too.)
 - The source is the Windows default output; another playback device can be picked in
   Audio → Audio settings → *Desktop audio from*.
 - A desktop track is never monitored (you already hear the desktop), and while it records its
@@ -55,7 +56,9 @@ usual: no audio interface input is needed.
 **CLICK** (or `C`) turns it on. Next to it: the sound (Beep, Click, Woodblock, Cowbell, Hi-hat,
 Rimshot — choosing one plays it once), its volume knob, the tempo and **TAP**: tap it (or `T`)
 in time at least twice and the tempo follows the last taps. The first beat of each bar is
-accented. Sound and volume are kept with the session and remembered for new sessions.
+accented. The click goes straight to the output: it doesn't pass through the master (no
+inserts, fader or MONO) and doesn't show on the master meters. Sound and volume are kept with
+the session and remembered for new sessions.
 
 ## MIDI (instruments printed to tape)
 1. Set the track's input to **MIDI**: a **♪** slot appears under it. Click it to load a VST3
@@ -100,6 +103,10 @@ sit before the fader).
 - 16Nøni opts out of Windows power throttling and uses 1 ms timers, so it keeps full speed
   when another window is in front.
 
+## Master
+The **MONO** button sums the master to mono, to check how the mix holds up on one speaker.
+It also applies to the mixdown export while it is on, and is saved with the session.
+
 ## Look
 Options → Accent colour changes the accent (amber by default) everywhere, with presets or any
 custom colour.
@@ -109,7 +116,7 @@ custom colour.
   runs it on every track, like a real multitrack. *CHOW (mix)* and *CHOW (per track)* use
   the CHOW Tape Model plug-in (if installed); per track uses about 0.3 ms of CPU per track per block.
 - **Per track:** the knobs control all the tracks, but each track has its own hidden values
-  that are slightly different (saturation, bias, age, damage, hiss ±10–25%), and its own
+  that are slightly different (saturation, bias, age, damage, hiss, each 2–10% up or down), and its own
   wow and flutter with different speeds and curves, as no two channels of a machine are
   aligned alike. A knob at 0 stays at 0 on every track.
 - **Saturation** drives the tape harder (input gain into the tape, level kept steady at
@@ -138,7 +145,8 @@ Right-click a channel number to import a WAV, export the track or erase it.
 
 ## Files
 - Session (as in Studio One): saving "Song" creates a folder `Song` with `Song.16n` in it and
-  a `Tracks` subfolder holding one 32-bit float WAV per recorded track, named after the track
+  a `Tracks` subfolder holding one 32-bit float WAV per recorded track (mono, or stereo for
+  stereo tracks), named after the track
   (`01 Guitar.wav`…). Saving again updates those files; renamed or erased tracks' old files
   are removed. Sessions saved by older versions open as before and move to this layout the
   next time they are saved.

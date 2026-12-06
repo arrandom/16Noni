@@ -31,8 +31,8 @@ def db_to_gain(db):
     return 0.0 if db <= -60.0 else 10.0 ** (db / 20.0)
 
 
-class TapeTrack:
-    """Una traccia del nastro: audio mono in blocchi allocati solo quando servono."""
+class _Lane:
+    """One channel of a tape track: audio in chunks allocated only when used."""
 
     def __init__(self):
         self.chunks = {}
@@ -91,6 +91,69 @@ class TapeTrack:
 
     def to_array(self):
         return self.read(0, self.length)
+
+    def copy(self):
+        c = _Lane()
+        c.chunks = {k: v.copy() for k, v in self.chunks.items()}
+        c.length = self.length
+        return c
+
+
+class TapeTrack:
+    """A track on the tape: mono, or stereo once something stereo is recorded or imported on
+    it (the desktop audio, a stereo WAV). Mono data is (n,), stereo data is (2, n)."""
+
+    def __init__(self):
+        self.l = _Lane()
+        self.r = None
+
+    @property
+    def stereo(self):
+        return self.r is not None
+
+    @property
+    def length(self):
+        return max(self.l.length, self.r.length if self.r is not None else 0)
+
+    def clear(self):
+        self.l.clear()
+        self.r = None
+
+    def make_stereo(self):
+        if self.r is None:
+            self.r = self.l.copy()  # what was there stays centred
+
+    def read(self, start, n):
+        if self.r is None:
+            return self.l.read(start, n)
+        return np.stack([self.l.read(start, n), self.r.read(start, n)])
+
+    def write(self, start, data):
+        data = np.asarray(data, F32)
+        if data.ndim == 2:
+            if self.r is None and not np.array_equal(data[0], data[1]):
+                self.make_stereo()
+            if self.r is None:
+                self.l.write(start, data[0])
+            else:
+                self.l.write(start, data[0])
+                self.r.write(start, data[1])
+        else:
+            self.l.write(start, data)
+            if self.r is not None:
+                self.r.write(start, data)
+
+    def read_interp(self, idx):
+        if self.r is None:
+            return self.l.read_interp(idx)
+        return np.stack([self.l.read_interp(idx), self.r.read_interp(idx)])
+
+    def to_array(self):
+        """(n,) or (n, 2), as WAV files want it."""
+        n = self.length
+        if self.r is None:
+            return self.l.read(0, n)
+        return np.stack([self.l.read(0, n), self.r.read(0, n)], 1)
 
 
 PRE_SLOTS = 2
@@ -181,6 +244,7 @@ class Engine:
         self.metro_sound = "Beep"
         self.desktop = None           # DesktopCapture while a track records the desktop audio
         self.preview = None           # a one-shot sound to play (metronome preview)
+        self.mono = False             # MONO button on the master
         self._desk = None
         self.loop = False
         self.loc_a = 0.0               # secondi
@@ -528,6 +592,11 @@ class Engine:
             d = self.desktop
             self._desk = d.read(n) if d is not None else None
             L, R = self._mix_block(self.pos, n, self.bus, inp, live=True)
+            np.clip(L, -1.0, 1.0, out=L)
+            np.clip(R, -1.0, 1.0, out=R)
+            # master meters show the mix only: the click goes straight to the output
+            self.master_peak[0] = max(self.master_peak[0], float(np.abs(L).max()))
+            self.master_peak[1] = max(self.master_peak[1], float(np.abs(R).max()))
             pv = self.preview
             if pv is not None:
                 k = min(n, len(pv))
@@ -539,7 +608,7 @@ class Engine:
                 if self.recording:
                     self._record(inp, n)
                 if self.metro:
-                    # the click skips the master inserts, so delay it by their latency
+                    # the click skips the master, so delay it by the master's latency
                     click = self._click(self.pos - self.master_latency() * self.speed, n)
                     L += click
                     R += click
@@ -552,8 +621,6 @@ class Engine:
 
             np.clip(L, -1.0, 1.0, out=L)
             np.clip(R, -1.0, 1.0, out=R)
-            self.master_peak[0] = max(self.master_peak[0], float(np.abs(L).max()))
-            self.master_peak[1] = max(self.master_peak[1], float(np.abs(R).max()))
             return np.stack([L, R], 1)
 
     def _record(self, inp, n):
@@ -575,15 +642,20 @@ class Engine:
             if tr.source == "midi":
                 start = start_midi - (tr.inst[0].latency if tr.inst[0] is not None else 0) - pre_lat
             elif tr.source == "desktop":
-                # what Windows plays now matches what you hear from the tape now
-                buffered = self.desktop.buffered if self.desktop is not None else 0
-                start = start_midi - pre_lat - buffered
+                # what Windows plays now matches what you hear from the tape now; the capture
+                # cushion is a constant (a varying offset would tear the take into pieces)
+                cushion = self.desktop.delay if self.desktop is not None else 0
+                start = start_midi - pre_lat - cushion
             else:
                 start = start_audio - pre_lat
             if start + m <= 0:
                 continue
-            if m != n:  # varispeed: il nastro scorre a velocità diversa
-                x = np.interp(np.arange(m) * (n / m), np.arange(n), x).astype(F32)
+            if m != n:  # varispeed: the tape runs at another speed
+                at = np.arange(m) * (n / m)
+                if x.ndim == 2:
+                    x = np.stack([np.interp(at, np.arange(n), c) for c in x]).astype(F32)
+                else:
+                    x = np.interp(at, np.arange(n), x).astype(F32)
             self.undo.append((k, start, tr.tape.read(start, m)))
             tr.tape.write(start, x)
         self.dirty = True
@@ -683,7 +755,7 @@ class Engine:
         sig = tr.tape.read_interp(idx + lat * self.speed if lat else idx)
         if not per_track:
             return sig
-        x = sig[None, :]
+        x = sig if sig.ndim == 2 else sig[None, :]
         tp = bus.track_tp(tr)
         if chow is not None:
             x = self._chow(chow, x)
@@ -693,7 +765,7 @@ class Engine:
             x = tp.damage(x, sr, min(1.0, self.damage * v.damage))
         # every track carries its own hiss (16 tracks add up, as on a real multitrack)
         x = tp.add_hiss(x, sr, self.hiss * v.hiss, self.age, scale=0.35)
-        return x[0]
+        return x if sig.ndim == 2 else x[0]
 
     @staticmethod
     def _mark_idle(slots, idle):
@@ -715,9 +787,7 @@ class Engine:
                 if d is None:
                     x = None
                 else:
-                    cols = [c for c in tr.inputs if c < 2] or [0, 1]
-                    x = np.ascontiguousarray(d[:, cols[0]] if len(cols) == 1 else d[:, cols].mean(axis=1),
-                                             dtype=F32)
+                    x = np.ascontiguousarray(d.T, dtype=F32)  # stereo (2, n)
             elif inp is not None and self.nin > 0:
                 x = self.input_signal(inp, tr.inputs)
             else:
@@ -725,8 +795,12 @@ class Engine:
             if x is None:
                 continue
             if self.pre_enabled and self.fx_active(tr.pre):
-                y = self._run_fx(tr.pre, np.stack([x, x]))
-                x = np.ascontiguousarray(y.mean(axis=0) if y.shape[0] > 1 else y[0], dtype=F32)
+                if x.ndim == 2:  # stereo source stays stereo
+                    y = self._run_fx(tr.pre, x)
+                    x = np.ascontiguousarray(y if y.shape[0] == 2 else np.vstack([y, y]), dtype=F32)
+                else:
+                    y = self._run_fx(tr.pre, np.stack([x, x]))
+                    x = np.ascontiguousarray(y.mean(axis=0) if y.shape[0] > 1 else y[0], dtype=F32)
             live[tr.idx] = x
         self._live_in = live
 
@@ -838,8 +912,15 @@ class Engine:
                     continue
                 sig = np.zeros(n, F32)  # keep feeding the inserts so reverb/delay tails ring out
             a = (tr.pan + 1.0) * math.pi / 4
+            if sig.ndim == 2:  # stereo track: pan works as balance
+                gl = F32(1.0 if tr.pan <= 0 else 1.0 - tr.pan)
+                gr = F32(1.0 if tr.pan >= 0 else 1.0 + tr.pan)
+                st_in = np.stack([sig[0] * gl, sig[1] * gr])
+            else:
+                st_in = None
             if active:
-                y = self._run_fx(tr.fx, np.stack([sig * F32(math.cos(a)), sig * F32(math.sin(a))]))
+                y = self._run_fx(tr.fx, st_in if st_in is not None else
+                                 np.stack([sig * F32(math.cos(a)), sig * F32(math.sin(a))]))
                 if y.shape[0] == 1:
                     y = np.vstack([y, y])
                 yl, yr = y[0], y[1]
@@ -859,7 +940,10 @@ class Engine:
             g = tr.gain
             if g <= 0:
                 continue
-            if yl is None:
+            if yl is None and st_in is not None:
+                L += st_in[0] * F32(g)
+                R += st_in[1] * F32(g)
+            elif yl is None:
                 L += sig * F32(g * math.cos(a))
                 R += sig * F32(g * math.sin(a))
             else:
@@ -891,6 +975,9 @@ class Engine:
         mg = F32(db_to_gain(self.master_db))
         L *= mg
         R *= mg
+        if self.mono:
+            m = (L + R) * F32(0.5)
+            L, R = m, m.copy()
         return L, R
 
     # ----------------------------------------------------------- export/render
@@ -940,6 +1027,7 @@ class Engine:
             self.pos = 0.0
             self.loop = False
             self.loc_a = self.loc_b = 0.0
+            self.mono = False
             self.metro = False
             self.bpm = 120.0
             self.undo = []
@@ -978,7 +1066,7 @@ class Engine:
                    master_fx=[s.to_dict() if s else None for s in self.master_fx],
                    master_db=self.master_db, tape_engine=self.tape_engine,
                    tape={k: getattr(self, k) for k in self.TAPE_DEFAULTS},
-                   bpm=self.bpm, metro=self.metro, metro_db=self.metro_db, metro_sound=self.metro_sound,
+                   mono=self.mono, bpm=self.bpm, metro=self.metro, metro_db=self.metro_db, metro_sound=self.metro_sound,
                    loop=self.loop,
                    loc_a=self.loc_a, loc_b=self.loc_b, monitor=self.monitor)
         with open(path, "w", encoding="utf-8") as f:
@@ -1023,7 +1111,7 @@ class Engine:
                 fp = os.path.join(root, td["file"])
                 try:
                     x, fsr = wavio.read_wav(fp)
-                    tr.tape.write(0, wavio.resample(x.mean(axis=1), fsr, self.sr))
+                    tr.tape.write(0, self._wav_to_tape(x, fsr))
                 except Exception as e:
                     warnings.append(f"{tr.name}: {e}")
         master_fx = [None] * fxmod.MAX_SLOTS
@@ -1045,6 +1133,7 @@ class Engine:
                 self.tape_engine = eng
             self.bpm = float(doc.get("bpm", 120))
             self.metro = bool(doc.get("metro", False))
+            self.mono = bool(doc.get("mono", False))
             self.metro_db = float(doc.get("metro_db", self.metro_db))
             self.metro_sound = doc.get("metro_sound", self.metro_sound)
             self.loop = bool(doc.get("loop", False))
@@ -1056,11 +1145,17 @@ class Engine:
         self.dirty = False
         return warnings
 
+    def _wav_to_tape(self, x, fsr):
+        """WAV data (n, ch) -> (n,) mono or (2, n) stereo at the session rate."""
+        if x.shape[1] >= 2 and not np.array_equal(x[:, 0], x[:, 1]):
+            return np.stack([wavio.resample(x[:, 0], fsr, self.sr), wavio.resample(x[:, 1], fsr, self.sr)])
+        return wavio.resample(x[:, 0] if x.shape[1] >= 2 else x.mean(axis=1), fsr, self.sr)
+
     def import_wav(self, k, path, at_seconds):
         x, fsr = wavio.read_wav(path)
-        mono = wavio.resample(x.mean(axis=1), fsr, self.sr)
+        data = self._wav_to_tape(x, fsr)
         with self.lock:
-            self.tracks[k].tape.write(int(at_seconds * self.sr), mono)
+            self.tracks[k].tape.write(int(at_seconds * self.sr), data)
         self.dirty = True
 
     def clear_track(self, k):

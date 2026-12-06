@@ -1,6 +1,7 @@
 """Desktop audio capture (what Windows is playing) through WASAPI loopback, via the
-soundcard package. A background thread fills a small buffer; the audio callback reads
-one block at a time."""
+soundcard package. A background thread fills a ring buffer; the audio callback reads one
+block at a time, with a small cushion against scheduling jitter and a gentle, continuous
+rate correction for the drift between the two sound devices' clocks (no gaps, no jumps)."""
 import threading
 import time
 
@@ -42,20 +43,32 @@ def default_name():
 class DesktopCapture:
     """Captures a playback device (None = the Windows default output) at the given rate."""
 
-    TARGET = 0.012  # seconds kept in the buffer: enough to ride over scheduling jitter
+    TARGET = 0.045      # seconds of cushion kept between capture and playback
+    WASAPI_BUF = 0.25   # seconds Windows buffers for us if Python is briefly busy
+    MAX_ADJ = 0.004     # rate correction limit (±0.4%: inaudible)
 
     def __init__(self, sr, device_id=None):
         self.sr = int(sr)
         self.device_id = device_id
         self.name = ""
         self.error = None
-        self._buf = np.zeros((0, 2), F32)
+        self.lost = 0               # times Windows reported dropped data
+        self.underruns = 0          # times playback ran dry and had to refill
+        size = int(self.sr * 2)
+        self._ring = np.zeros((size, 2), F32)
+        self._size = size
+        self._w = 0                 # frames written (absolute)
+        self._r = 0.0               # read position (absolute, fractional)
         self._lock = threading.Lock()
+        self._filling = True
+        self._ratio = 1.0
+        self.buffered = 0
+        self.delay = int(self.TARGET * self.sr)  # fixed capture delay, for placing the take
         self._stop = threading.Event()
-        self.buffered = 0          # frames waiting when the last block was read (for alignment)
         self._thread = threading.Thread(target=self._run, name="desktop-audio", daemon=True)
         self._thread.start()
 
+    # ------------------------------------------------------------ capture thread
     def _run(self):
         try:
             import ctypes
@@ -64,16 +77,20 @@ class DesktopCapture:
             pass
         try:
             if self.device_id is None:
-                spk = sc.default_speaker()
-                mic = sc.get_microphone(spk.id, include_loopback=True)
+                mic = sc.get_microphone(sc.default_speaker().id, include_loopback=True)
             else:
                 mic = sc.get_microphone(self.device_id, include_loopback=True)
             self.name = mic.name
-            with mic.recorder(samplerate=self.sr, channels=2, blocksize=128) as rec:
+            # the blocksize sets the WASAPI buffer length: a generous one never overflows
+            with mic.recorder(samplerate=self.sr, channels=2, blocksize=int(self.sr * self.WASAPI_BUF)) as rec:
                 while not self._stop.is_set():
-                    d = rec.record(numframes=None)
+                    with warnings.catch_warnings(record=True) as w:
+                        warnings.simplefilter("always")
+                        d = rec.record(numframes=None)
+                    if any("discontinuity" in str(x.message) for x in w) and self._w > self.sr:
+                        self.lost += 1
                     if d is None or len(d) == 0:
-                        time.sleep(0.002)
+                        time.sleep(0.003)
                         continue
                     d = np.asarray(d, dtype=F32)
                     if d.ndim == 1:
@@ -82,28 +99,56 @@ class DesktopCapture:
                         d = np.repeat(d, 2, axis=1)
                     elif d.shape[1] > 2:
                         d = d[:, :2]
-                    with self._lock:
-                        self._buf = np.concatenate([self._buf, d])
-                        limit = int(self.sr * 0.25)
-                        if len(self._buf) > limit:  # nobody is reading: don't grow forever
-                            self._buf = self._buf[-limit:]
+                    self._push(d)
+                    time.sleep(0.004)
         except Exception as e:
             self.error = str(e)
 
-    def read(self, n):
-        """n frames (n, 2). Pads with silence when Windows plays nothing, and drops old audio
-        when the two clocks drift apart, so the delay stays around TARGET."""
+    def _push(self, d):
+        n = len(d)
         with self._lock:
-            buf = self._buf
-            keep = n + int(self.TARGET * self.sr)
-            if len(buf) > keep + n:
-                buf = buf[len(buf) - keep:]
-            self.buffered = len(buf)
-            out = buf[:n]
-            self._buf = buf[n:]
-        if len(out) < n:
-            out = np.concatenate([np.zeros((n - len(out), 2), F32), out])
-        return out
+            i = self._w % self._size
+            k = min(n, self._size - i)
+            self._ring[i:i + k] = d[:k]
+            if k < n:
+                self._ring[:n - k] = d[k:]
+            self._w += n
+            if self._w - self._r > self._size - 4096:  # nobody reads: keep only the latest audio
+                self._r = float(self._w - int(self.TARGET * self.sr))
+
+    # ------------------------------------------------------------ audio callback side
+    def read(self, n):
+        """n frames (n, 2). Starts (and restarts after Windows has been silent for a while)
+        with a short cushion, then follows the capture clock smoothly."""
+        target = self.TARGET * self.sr
+        with self._lock:
+            level = self._w - self._r
+            if self._filling:
+                if level < target + n:
+                    self.buffered = int(level)
+                    return np.zeros((n, 2), F32)
+                self._filling = False
+                self._r = self._w - target - n  # start exactly at the cushion
+                level = self._w - self._r
+            # slow servo: more audio waiting than the cushion -> read a hair faster
+            err = (level - n - target) / target
+            want = 1.0 + max(-self.MAX_ADJ, min(self.MAX_ADJ, err * 0.002))
+            self._ratio += (want - self._ratio) * 0.05
+            pos = self._r + np.arange(n) * self._ratio
+            need = int(pos[-1]) + 2
+            if need > self._w:  # ran dry (Windows stopped delivering): fade out and refill
+                self.underruns += 1
+                self._filling = True
+                self.buffered = int(level)
+                return np.zeros((n, 2), F32)
+            i0 = np.floor(pos).astype(np.int64)
+            fr = (pos - i0).astype(F32)[:, None]
+            a = self._ring[i0 % self._size]
+            b = self._ring[(i0 + 1) % self._size]
+            out = a + (b - a) * fr
+            self._r += n * self._ratio
+            self.buffered = int(self._w - self._r)
+        return out.astype(F32)
 
     def close(self):
         self._stop.set()

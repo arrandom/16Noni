@@ -72,7 +72,7 @@ def db_text(db):
     return "-∞" if db <= -60 else f"{db:+.1f}"
 
 
-DESKTOP_OPTS = [("Desktop", (0, 1)), ("Desktop L", (0,)), ("Desktop R", (1,))]
+DESKTOP_OPTS = [("Desktop", (0, 1))]  # recorded in stereo
 
 
 def input_options(nin):
@@ -614,8 +614,7 @@ class Strip(tk.Frame):
             self.in_var.set("MIDI")
             return
         if self.tr.source == "desktop":
-            cur = tuple(self.tr.inputs)
-            self.in_var.set(next((lab for lab, ch in DESKTOP_OPTS if ch == cur), "Desktop"))
+            self.in_var.set("Desktop")
             return
         if not self.in_opts:
             self.in_var.set("—")
@@ -1375,6 +1374,8 @@ class App:
             b = FxSlotButton(mins, self, lambda: self.engine.master_fx, j, "Master")
             b.pack(fill="x", pady=(0, 1))
             self.master_fx_buttons.append(b)
+        self.mono_btn = Btn(ms, "MONO", self.toggle_mono, font=(FONT, 8, "bold"), padx=4)
+        self.mono_btn.pack(fill="x", padx=4, pady=(8, 0))
         self.xrun_lbl = tk.Label(ms, text="", bg=C["panel"], fg=C["dim"], font=(FONT, 7))
         self.xrun_lbl.pack(pady=(4, 0))
         # spacer sized at run time so the master fader starts at the same height as the tracks'
@@ -1664,6 +1665,13 @@ class App:
 
     def toggle_metro(self):
         self.engine.metro = not self.engine.metro
+
+    def toggle_mono(self):
+        e = self.engine
+        e.mono = not e.mono
+        e.dirty = True
+        self.flash_status("MONO: the master is summed to mono (also in the mixdown export)." if e.mono
+                          else "MONO off: stereo master.")
 
     def _apply_metro_defaults(self):
         e = self.engine
@@ -2495,6 +2503,7 @@ class App:
             self.b_ff.set_on(e.state == "ff")
             self.loop_btn.set_on(e.loop)
             self.click_btn.set_on(e.metro)
+            self.mono_btn.set_on(e.mono)
             self.b_eco.set_on(e.eco)
             self._eco_service()
             self._desktop_service()
