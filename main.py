@@ -252,11 +252,13 @@ class Meter(tk.Canvas):
             self.create_line(0, y, self.w, y, fill="#24211d", tags="tick")
         self.tag_lower("tick")
 
-    def resize(self, h):
-        if h != self.h:
-            self.h = h
-            self.configure(height=h)
+    def resize(self, h, w=None):
+        w = self.w if w is None else int(w)
+        if h != self.h or w != self.w:
+            self.h, self.w = h, w
+            self.configure(height=h, width=w)
             self._ticks()
+            self._last = None  # redraw at the new size
 
     def _y(self, db):
         frac = min(1.0, max(0.0, (db + 60.0) / 60.0))
@@ -295,6 +297,7 @@ def make_fader(master, command, length=150):
 
 class FxSlotButton(tk.Label):
     """One insert slot. Left click: add / open editor. Right click: menu."""
+    chain = "fx"  # "fx" (track or master inserts), "pre" (pre-record inserts) or "inst"
 
     def __init__(self, master, app, slots_getter, index, owner_name, empty="—"):
         super().__init__(master, text=empty, bg=C["black"], fg=C["dim"], font=(FONT, 7),
@@ -368,6 +371,7 @@ class FxSlotButton(tk.Label):
 class InstSlotButton(FxSlotButton):
     """The instrument of a MIDI track (one slot, no drag and drop)."""
     instrument = True
+    chain = "inst"
 
     def _motion(self, e):
         return
@@ -481,7 +485,7 @@ class Strip(tk.Frame):
         self.in_opts = []
         self.inp = ttk.Combobox(self, textvariable=self.in_var, width=6, state="readonly",
                                 style="N.TCombobox", font=(FONT, 8))
-        self.inp.pack(padx=3, pady=2)
+        self.inp.pack(fill="x", padx=3, pady=2)
         self.inp.bind("<<ComboboxSelected>>", self._input_changed)
         self.inst_btn = InstSlotButton(self, app, lambda: self.tr.inst, 0, f"Track {idx + 1}")
         self.inst_btn.strip = self
@@ -494,6 +498,7 @@ class Strip(tk.Frame):
         for j in range(PRE_SLOTS):
             b = FxSlotButton(self.pre_frame, app, lambda: self.tr.pre, j, f"Track {idx + 1} pre-record",
                              empty="PRE —")
+            b.chain = "pre"
             b.pack(fill="x", pady=(0, 1))
             self.pre_buttons.append(b)
 
@@ -529,14 +534,22 @@ class Strip(tk.Frame):
         self.db = tk.Label(self, text=db_text(tr.fader_db), bg=C["panel"], fg=C["dim"], font=(MONO, 8))
         self.db.pack(pady=(0, 3))
 
+        for w in (self.num, self, self.db):
+            w.bind("<Button-3>", self._menu)
+
+    def _menu(self, e):
+        app, idx = self.app, self.idx
         menu = tk.Menu(self, tearoff=0)
         menu.add_command(label="Rename", command=lambda: (self.name.focus_set(), self.name.select_range(0, "end")))
         menu.add_command(label="Import WAV at playhead…", command=lambda: app.import_wav(idx))
         menu.add_command(label="Export track as WAV…", command=lambda: app.export_track(idx))
         menu.add_separator()
+        app.chain_menu_items(menu, self.tr.fx, "fx", f"Track {idx + 1}")
+        if app.engine.pre_enabled:
+            app.chain_menu_items(menu, self.tr.pre, "pre", f"Track {idx + 1}")
+        menu.add_separator()
         menu.add_command(label="Erase track…", command=lambda: app.clear_track(idx))
-        for w in (self.num, self, self.db):
-            w.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
+        menu.tk_popup(e.x_root, e.y_root)
 
     @property
     def tr(self):
@@ -1062,6 +1075,8 @@ class App:
         self.scan_state = None
         self._scan_thread = None
         self.fx_windows = {}
+        self.clip_slot = None                       # a copied insert (its settings, as saved in a session)
+        self.clip_chain = {"fx": None, "pre": None}  # a copied chain of inserts / pre-record inserts
         self._loading = None
         self._fit_job = None
         self._last_status = 0
@@ -1357,16 +1372,22 @@ class App:
         self.fader_len = 150
         mix.bind("<Configure>", self._on_mix_resize)
         inner = tk.Frame(mix, bg=C["bg"])
-        inner.pack(fill="y", expand=True)
+        inner.pack(fill="both", expand=True)
+        self.mix_inner = inner
         self.strips = []
         for i in range(NUM_TRACKS):
             s = Strip(inner, self, i)
-            s.pack(side="left", fill="y", padx=1)
+            s.grid(row=0, column=i, sticky="nsew", padx=1)
+            inner.grid_columnconfigure(i, weight=1, uniform="strip")  # all strips share the width
             s.show_pre(e.pre_enabled)
             self.strips.append(s)
+        inner.grid_rowconfigure(0, weight=1)
         ms = tk.Frame(inner, bg=C["panel"], highlightthickness=1, highlightbackground=C["amber"])
-        ms.pack(side="left", fill="y", padx=(8, 0))
-        tk.Label(ms, text="MASTER", bg=C["panel2"], fg=C["amber"], font=(FONT, 10, "bold")).pack(fill="x")
+        ms.grid(row=0, column=NUM_TRACKS, sticky="ns", padx=(8, 0))
+        self.master_strip = ms
+        m_title = tk.Label(ms, text="MASTER", bg=C["panel2"], fg=C["amber"], font=(FONT, 10, "bold"))
+        m_title.pack(fill="x")
+        m_title.bind("<Button-3>", self._master_menu)
         tk.Label(ms, text="INSERTS", bg=C["panel"], fg=C["dim"], font=(FONT, 7, "bold")).pack(pady=(6, 1))
         mins = tk.Frame(ms, bg=C["panel"])
         mins.pack(fill="x", padx=4)
@@ -1396,7 +1417,16 @@ class App:
         self.status.pack(fill="x", side="bottom", before=mix)
 
     # ---------------------------------------------------- smooth resizing
+    STRIP_MAX = 120  # widest a channel strip gets (x UI scale), so huge screens don't stretch it
+
     def _on_mix_resize(self, ev):
+        # The strips share the window's width, up to STRIP_MAX each: past that, the mixer
+        # stays centred. This is cheap, so it follows the window at once.
+        most = NUM_TRACKS * (int(self.STRIP_MAX * UI) + 2) + self.master_strip.winfo_reqwidth() + int(8 * UI)
+        pad = max(0, (ev.width - most) // 2)
+        if pad != getattr(self, "_mix_pad", 0):
+            self._mix_pad = pad
+            self.mix_inner.pack_configure(padx=pad)
         # Resize faders only once the window has stopped changing size, so the
         # layout is recomputed once instead of on every intermediate size.
         if self._fit_job is not None:
@@ -1415,6 +1445,7 @@ class App:
 
     def _fit_faders(self, height, force=False):
         self._fit_job = None
+        self._fit_widths()
         fixed = self.strips[0].winfo_reqheight() - self.fader_len
         new = int(max(110 * UI, min(520 * UI, height - fixed - 8)))
         if abs(new - self.fader_len) < 6 and not force:
@@ -1428,6 +1459,22 @@ class App:
         for m in self.m_meters:
             m.resize(new)
         self.root.after_idle(self._align_master)
+
+    def _fit_widths(self):
+        """Wider strips get a slightly thicker fader and meter."""
+        try:
+            self.root.update_idletasks()
+            w = self.strips[0].winfo_width()
+        except tk.TclError:
+            return
+        k = max(0.0, min(1.0, (w / UI - 62) / (self.STRIP_MAX - 62)))  # 0 = narrowest, 1 = widest
+        fw, mw = int((16 + 8 * k) * UI), int((8 + 4 * k) * UI)
+        if (fw, mw) == getattr(self, "_fit_w", None):
+            return
+        self._fit_w = (fw, mw)
+        for s in self.strips:
+            s.fader.configure(width=fw)
+            s.meter.resize(s.meter.h, mw)
 
     def _keys(self):
         r = self.root
@@ -1745,6 +1792,9 @@ class App:
                               variable=tk.BooleanVar(value=s.bypass), command=lambda: self.toggle_bypass(s))
             m.add_command(label="Replace instrument…", command=lambda: self.choose_vst3(btn))
             m.add_separator()
+            m.add_command(label="Copy", command=lambda: self.copy_fx(btn))
+            self._paste_item(m, btn)
+            m.add_separator()
             m.add_command(label="Remove", command=lambda: self.remove_fx(slots, i))
             m.tk_popup(ev.x_root, ev.y_root)
             return
@@ -1756,6 +1806,7 @@ class App:
         add.add_command(label="VST3 plug-in…", command=lambda: self.choose_vst3(btn))
         if s is None:
             m.add_cascade(label="Add effect", menu=add)
+            self._paste_item(m, btn)
         else:
             m.add_command(label=f"Edit {s.name}…", command=lambda: self.open_fx_editor(btn))
             m.add_checkbutton(label="Bypass", onvalue=True, offvalue=False,
@@ -1766,8 +1817,130 @@ class App:
             if i < len(slots) - 1:
                 m.add_command(label="Move down", command=lambda: self.move_fx(slots, i, 1))
             m.add_separator()
+            m.add_command(label="Copy", command=lambda: self.copy_fx(btn))
+            self._paste_item(m, btn)
+            m.add_separator()
             m.add_command(label="Remove", command=lambda: self.remove_fx(slots, i))
+        m.add_separator()
+        self.chain_menu_items(m, slots, btn.chain, btn.owner.replace(" pre-record", ""))
         m.tk_popup(ev.x_root, ev.y_root)
+
+    # ---------------------------------------------------- copy / paste of inserts
+    def _paste_item(self, m, btn):
+        c = self.clip_slot
+        ok = c is not None and (c["kind"] == "instrument") == (btn.chain == "inst")
+        m.add_command(label=f"Paste {c['name']}" if ok else "Paste", state="normal" if ok else "disabled",
+                      command=lambda: self.paste_fx(btn))
+
+    def chain_menu_items(self, m, slots, kind, owner):
+        """Copy / paste of a whole chain: the inserts, or (kind "pre") the pre-record inserts."""
+        what = "pre-record inserts" if kind == "pre" else "inserts"
+        has = any(s is not None for s in slots)
+        m.add_command(label=f"Copy {what} of {owner}", state="normal" if has else "disabled",
+                      command=lambda: self.copy_chain(slots, kind, owner))
+        clip = self.clip_chain[kind]
+        if clip is not None:
+            names = ", ".join(d["name"] for d in clip["slots"] if d)
+            label = f"Paste {what} ({names})"
+            if len(label) > 60:
+                label = label[:58] + "…)"
+        else:
+            label = f"Paste {what}"
+        m.add_command(label=label, state="normal" if clip is not None else "disabled",
+                      command=lambda: self.paste_chain(slots, kind, owner))
+
+    def copy_fx(self, btn):
+        s = btn.slot
+        if s is None:
+            return
+        self.clip_slot = s.to_dict()
+        self.flash_status(f"{s.name} copied: right-click another slot → Paste.")
+
+    def copy_chain(self, slots, kind, owner):
+        what = "pre-record inserts" if kind == "pre" else "inserts"
+        self.clip_chain[kind] = dict(owner=owner, slots=[None if s is None else s.to_dict() for s in slots])
+        self.flash_status(f"{what.capitalize()} of {owner} copied: right-click another track → Paste {what}.")
+
+    def _make_slots(self, dicts, done):
+        """New inserts from copied settings (VST3s load on the main thread), then done(slots)."""
+        if self._loading is not None:
+            self.flash_status("Another plug-in is still loading…")
+            return
+        if any(d and d["kind"] != "builtin" for d in dicts):
+            self.flash_status("Loading " + ", ".join(d["name"] for d in dicts if d) + "…")
+            self._last_status = time.monotonic() + 60
+        self.mt.close_editor()
+
+        def make():
+            out, errs = [], []
+            for d in dicts:
+                try:
+                    loader = fx.load_instrument if d and d["kind"] == "instrument" else fx.load_vst3
+                    out.append(fx.slot_from_dict(d, loader))
+                except Exception as ex:
+                    out.append(None)
+                    errs.append(f"{d['name']}: {ex}")
+            return out, errs
+
+        fut = self.mt.submit(make)
+        self._loading = fut
+
+        def poll():
+            if not fut.done():
+                self.root.after(60, poll)
+                return
+            self._loading = None
+            self._last_status = 0
+            try:
+                out, errs = fut.result()
+            except Exception as ex:
+                out, errs = [], [str(ex)]
+            if errs:
+                messagebox.showerror(APP, "Could not paste:\n" + "\n".join(errs))
+            done(out)
+
+        poll()
+
+    def paste_fx(self, btn):
+        c = self.clip_slot
+        if c is None or (c["kind"] == "instrument") != (btn.chain == "inst"):
+            return
+
+        def done(out):
+            if out and out[0] is not None:
+                self._place_fx(btn, out[0])
+                self.flash_status(f"{out[0].name} pasted on {btn.owner}.")
+
+        self._make_slots([c], done)
+
+    def paste_chain(self, slots, kind, owner):
+        clip = self.clip_chain[kind]
+        if clip is None:
+            return
+
+        def done(out):
+            out = (list(out) + [None] * len(slots))[:len(slots)]
+            for s in slots:
+                self._close_fx_window(s)
+            with self.engine.lock:
+                slots[:] = out
+            self.engine.dirty = True
+            self._refresh_slots()
+            what = "Pre-record inserts" if kind == "pre" else "Inserts"
+            self.flash_status(f"{what} of {clip['owner']} pasted on {owner}.")
+
+        self._make_slots(clip["slots"], done)
+
+    def _master_menu(self, e):
+        m = tk.Menu(self.root, tearoff=0)
+        self.chain_menu_items(m, self.engine.master_fx, "fx", "Master")
+        m.tk_popup(e.x_root, e.y_root)
+
+    def _refresh_slots(self):
+        for btns in [s.fx_buttons + s.pre_buttons for s in self.strips] + [self.master_fx_buttons]:
+            for bt in btns:
+                bt._shown = None
+                bt.refresh()
 
     def _place_fx(self, btn, slot):
         slots = btn.get_slots()
@@ -1829,10 +2002,7 @@ class App:
             else:
                 a[i], b[j] = b[j], a[i]
         self.engine.dirty = True
-        for btns in [s.fx_buttons + s.pre_buttons for s in self.strips] + [self.master_fx_buttons]:
-            for bt in btns:
-                bt._shown = None
-                bt.refresh()
+        self._refresh_slots()
 
     def remove_fx(self, slots, i):
         self._close_fx_window(slots[i])

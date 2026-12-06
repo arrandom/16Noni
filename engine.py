@@ -172,7 +172,7 @@ class Track:
         self.mute = False
         self.solo = False
         self.armed = False
-        self.inputs = (idx,)          # input channels summed into this track (e.g. (0, 1) = In 1+2)
+        self.inputs = (0,)            # input channels summed into this track (In 1 by default; (0, 1) = In 1+2)
         self.source = "audio"         # "audio" or "midi" (MIDI played through an instrument, printed as audio)
         self.inst = [None]            # instrument slot (a one-slot list, like the insert chains)
         self.var = tapemod.TrackVariation(idx)  # hidden per-track tape differences
@@ -1094,7 +1094,7 @@ class Engine:
                 except Exception as e:
                     warnings.append(f"{tr.name}, instrument: {e}")
             if "inputs" in td:
-                tr.inputs = tuple(int(c) for c in td["inputs"]) or (tr.idx,)
+                tr.inputs = tuple(int(c) for c in td["inputs"]) or (0,)
             else:
                 tr.inputs = (int(td.get("input_ch", tr.idx)),)
             for j, sd_ in enumerate((td.get("fx") or [])[:fxmod.MAX_SLOTS]):
