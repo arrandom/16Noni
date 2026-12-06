@@ -2,32 +2,42 @@
 soundcard package. A background thread fills a ring buffer; the audio callback reads one
 block at a time, with a small cushion against scheduling jitter and a gentle, continuous
 rate correction for the drift between the two sound devices' clocks (no gaps, no jumps)."""
+import sys
 import threading
 import time
 
 import numpy as np
 
-try:
-    import warnings
-
-    import soundcard as sc
-    # WASAPI flags a "discontinuity" whenever Windows has been silent: harmless here
-    warnings.filterwarnings("ignore", message="data discontinuity in recording")
-except Exception:  # not installed / not Windows
-    sc = None
+import importlib.util
+import warnings
 
 F32 = np.float32
+_sc = None
+
+
+def _soundcard():
+    """Imported only when desktop audio is actually used, and never on the main thread at
+    start-up: soundcard sets up COM when it is imported, and done before PortAudio starts it
+    hides every ASIO driver."""
+    global _sc
+    if _sc is None:
+        import soundcard
+        # WASAPI flags a "discontinuity" whenever Windows has been silent: harmless here
+        warnings.filterwarnings("ignore", message="data discontinuity in recording")
+        _sc = soundcard
+    return _sc
 
 
 def available():
-    return sc is not None
+    return sys.platform == "win32" and importlib.util.find_spec("soundcard") is not None
 
 
 def list_sources():
     """Playback devices that can be captured: [(id, name)]."""
-    if sc is None:
+    if not available():
         return []
     try:
+        sc = _soundcard()
         return [(m.id, m.name) for m in sc.all_microphones(include_loopback=True) if m.isloopback]
     except Exception:
         return []
@@ -35,7 +45,7 @@ def list_sources():
 
 def default_name():
     try:
-        return sc.default_speaker().name
+        return _soundcard().default_speaker().name
     except Exception:
         return ""
 
@@ -76,6 +86,7 @@ class DesktopCapture:
         except Exception:
             pass
         try:
+            sc = _soundcard()
             if self.device_id is None:
                 mic = sc.get_microphone(sc.default_speaker().id, include_loopback=True)
             else:
