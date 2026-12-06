@@ -1,4 +1,4 @@
-"""Insert effects for 16NÃ¸ni: built-in effects and VST3 plug-ins (via pedalboard)."""
+"""Insert effects for 16Nøni: built-in effects and VST3 plug-ins (via pedalboard)."""
 import base64
 import os
 
@@ -129,7 +129,7 @@ class FxSlot:
 
     @property
     def short(self):
-        return self.name if len(self.name) <= 11 else self.name[:10] + "â€¦"
+        return self.name if len(self.name) <= 11 else self.name[:10] + "…"
 
     def set_value(self, i, v):
         p = self.params[i]
@@ -187,7 +187,7 @@ def _open_vst3(path):
     except ValueError as e:
         if "1-channel" in str(e):
             raise RuntimeError(
-                "This plug-in only accepts stereo input, and the plug-in host library used by 16NÃ¸ni "
+                "This plug-in only accepts stereo input, and the plug-in host library used by 16Nøni "
                 "(pedalboard) opens every plug-in in mono first, which it refuses.") from e
         raise
 
@@ -233,7 +233,7 @@ _LOWLAT_CHOICES = ("zero latency", "low latency", "no latency", "minimum phase",
 
 def eco_enter(slot):
     """Switches a VST3 to its low-latency settings when it has any (low/zero-latency or live
-    mode switches, look-ahead, oversampling, linear phaseâ€¦). Returns the number of
+    mode switches, look-ahead, oversampling, linear phase…). Returns the number of
     parameters changed; eco_exit() restores them exactly."""
     if slot is None or slot.kind not in ("vst3", "instrument") or slot._eco_saved is not None:
         return 0

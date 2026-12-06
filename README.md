@@ -14,7 +14,8 @@ for both input and output. Leave the buffer on *Auto* and set it in the driver's
 control panel. Playback uses the interface's outputs 1–2.
 
 ## Recording
-1. Pick the channel's input: `In 1`, `In 2`… or a pair such as `In 1+2` (both inputs summed onto one track).
+1. Pick the channel's input (every track starts on `In 1`): `In 1`, `In 2`… or a pair such as
+   `In 1+2` (both inputs summed onto one track).
 2. Press the channel's **● REC** to arm it.
 3. Press **●** in the transport (or `R`): the tape rolls and records on the armed tracks.
    While playing, `R` punches in and out. Recording replaces what was on the tape;
@@ -85,7 +86,14 @@ sit before the fader).
 - **Bypass plug-ins with no audio** (Options, on by default): a chain that gets no audio goes to
   sleep once its tail has died away (its slots show `◦`), and wakes up as soon as audio arrives.
 - Click a full slot to open its editor; right-click for bypass, replace and remove.
-- Drag a slot up or down to reorder the chain; drop it on another channel's slot to swap them.
+- **Drag and drop:** drag an effect to another slot of the same chain to move it there (if that
+  slot is full, the two swap places). Drop it on an empty slot of another track (or the master)
+  to put a copy there; on a full slot of another track, the two swap.
+- **Copy and paste:** right-click an effect → *Copy*, then right-click any other slot → *Paste*
+  (a new copy with the same settings; instruments paste only into ♪ slots). To copy a whole
+  chain, right-click a slot or the track number → *Copy inserts of Track N*, then *Paste inserts*
+  on another track (or on the MASTER label): it replaces that track's inserts. Pre-record inserts
+  have their own *Copy / Paste pre-record inserts*, so the two chains never mix.
 - Plug-ins and their settings are saved with the session.
 - VST3 windows open centred over 16Nøni and float above it while 16Nøni is the active app.
   One at a time: opening another plug-in closes the previous window.
@@ -110,6 +118,8 @@ It also applies to the mixdown export while it is on, and is saved with the sess
 ## Look
 Options → Accent colour changes the accent (amber by default) everywhere, with presets or any
 custom colour.
+The channel strips and the master (as wide as a track) share the window's width (faders and meters get a little thicker as they
+widen), up to a maximum: on very large screens the mixer stays centred instead of stretching.
 
 ## Tape character
 - **Engine:** *Built-in (mix)* is 16Nøni's own model on the mix. *Built-in (per track)*
