@@ -8,6 +8,7 @@ import threading
 import numpy as np
 
 import fx as fxmod
+import metronome
 import tape as tapemod
 import wavio
 
@@ -177,6 +178,10 @@ class Engine:
         self.metro = False
         self.bpm = 120.0
         self.metro_db = -10.0
+        self.metro_sound = "Beep"
+        self.desktop = None           # DesktopCapture while a track records the desktop audio
+        self.preview = None           # a one-shot sound to play (metronome preview)
+        self._desk = None
         self.loop = False
         self.loc_a = 0.0               # secondi
         self.loc_b = 0.0
@@ -441,7 +446,7 @@ class Engine:
         """Senza trasporto: parte in registrazione. In play: punch-in / punch-out."""
         if not self.any_armed():
             return False
-        if self.nin == 0 and not any(t.armed and t.source == "midi" for t in self.tracks):
+        if self.nin == 0 and not any(t.armed and t.source in ("midi", "desktop") for t in self.tracks):
             return False
         if self.state == "play":
             if self.recording:
@@ -520,7 +525,15 @@ class Engine:
                     t.peak = 0.0
                 return np.zeros((n, 2), F32)
 
+            d = self.desktop
+            self._desk = d.read(n) if d is not None else None
             L, R = self._mix_block(self.pos, n, self.bus, inp, live=True)
+            pv = self.preview
+            if pv is not None:
+                k = min(n, len(pv))
+                L[:k] += pv[:k]
+                R[:k] += pv[:k]
+                self.preview = pv[k:] if len(pv) > k else None
 
             if self.state == "play":
                 if self.recording:
@@ -561,6 +574,10 @@ class Engine:
             pre_lat = self.chain_latency(tr.pre) if self.pre_enabled else 0
             if tr.source == "midi":
                 start = start_midi - (tr.inst[0].latency if tr.inst[0] is not None else 0) - pre_lat
+            elif tr.source == "desktop":
+                # what Windows plays now matches what you hear from the tape now
+                buffered = self.desktop.buffered if self.desktop is not None else 0
+                start = start_midi - pre_lat - buffered
             else:
                 start = start_audio - pre_lat
             if start + m <= 0:
@@ -634,13 +651,17 @@ class Engine:
 
     def _click(self, pos, n):
         sr = self.sr
+        acc, nor = metronome.sounds(self.metro_sound, sr)
         tpos = pos + np.arange(n) * self.speed
         beat = 60.0 / max(20.0, self.bpm) * sr
-        ph = np.mod(tpos, beat)
+        ph = np.mod(tpos, beat).astype(np.int64)
         accent = (np.floor(tpos / beat).astype(np.int64) % 4) == 0
-        freq = np.where(accent, 1760.0, 1046.0)
-        env = np.exp(-ph / (0.006 * sr)) * (ph < 0.04 * sr)
-        return (np.sin(2 * np.pi * freq * ph / sr) * env * db_to_gain(self.metro_db)).astype(F32)
+        out = np.zeros(n, F32)
+        m = accent & (ph < len(acc))
+        out[m] = acc[ph[m]]
+        m = ~accent & (ph < len(nor))
+        out[m] = nor[ph[m]]
+        return out * F32(db_to_gain(self.metro_db))
 
     def _fir(self, x, bus, ch, h):
         buf = np.concatenate([bus.fir_state[ch], x])
@@ -689,6 +710,14 @@ class Engine:
                 continue
             if tr.source == "midi":
                 x = self._midi_live.get(tr.idx)
+            elif tr.source == "desktop":
+                d = self._desk
+                if d is None:
+                    x = None
+                else:
+                    cols = [c for c in tr.inputs if c < 2] or [0, 1]
+                    x = np.ascontiguousarray(d[:, cols[0]] if len(cols) == 1 else d[:, cols].mean(axis=1),
+                                             dtype=F32)
             elif inp is not None and self.nin > 0:
                 x = self.input_signal(inp, tr.inputs)
             else:
@@ -777,7 +806,10 @@ class Engine:
         auto = self.auto_bypass
         for tr in self.tracks:
             sig = None
-            if live and tr.armed and (tr.source == "midi" or (inp is not None and self.nin > 0)):
+            if live and tr.armed and tr.source == "desktop":
+                if self.recording and playing:
+                    continue  # you hear the desktop directly; keep the old tape quiet
+            elif live and tr.armed and (tr.source == "midi" or (inp is not None and self.nin > 0)):
                 mon = self.monitor
                 if tr.source == "midi" and mon == "direct":
                     mon = "auto"  # the interface can't monitor a synth: always hear the instrument
@@ -914,28 +946,40 @@ class Engine:
         self.dirty = False
 
     def save_session(self, path):
-        base = os.path.splitext(path)[0]
-        folder = base + "_tracks"
+        """Writes <folder>/<name>.16n and the audio of every track in <folder>/Tracks
+        (the folder layout is chosen by the UI, like Studio One: one folder per session)."""
+        folder = os.path.join(os.path.dirname(os.path.abspath(path)), "Tracks")
         os.makedirs(folder, exist_ok=True)
         tracks = []
+        written = set()
         for tr in self.tracks:
             fname = None
-            target = os.path.join(folder, f"track_{tr.idx + 1:02d}.wav")
+            safe = "".join(ch for ch in tr.name if ch not in '\\/:*?"<>|').strip() or f"Track {tr.idx + 1}"
+            target = os.path.join(folder, f"{tr.idx + 1:02d} {safe}.wav")
             if tr.tape.length > 0:
-                fname = os.path.join(os.path.basename(folder), os.path.basename(target))
+                fname = "Tracks/" + os.path.basename(target)
                 wavio.write_wav(target, tr.tape.to_array(), self.sr, bits=32)
-            elif os.path.exists(target):
-                os.remove(target)
+                written.add(os.path.basename(target).lower())
             tracks.append(dict(name=tr.name, fader_db=tr.fader_db, pan=tr.pan, mute=tr.mute,
                                solo=tr.solo, inputs=list(tr.inputs), file=fname, source=tr.source,
                                instrument=tr.inst[0].to_dict() if tr.inst[0] else None,
                                fx=[s.to_dict() if s else None for s in tr.fx],
                                pre=[s.to_dict() if s else None for s in tr.pre]))
-        doc = dict(app="16Noni", version=3, sr=self.sr, tracks=tracks, eco=self.eco,
+        # files of this session's tracks that are now stale (track renamed or erased)
+        for fn in os.listdir(folder):
+            low = fn.lower()
+            if (low.endswith(".wav") and low not in written and len(low) > 3 and low[:2].isdigit()
+                    and low[2] == " " and 1 <= int(low[:2]) <= NUM_TRACKS):
+                try:
+                    os.remove(os.path.join(folder, fn))
+                except OSError:
+                    pass
+        doc = dict(app="16Noni", version=4, sr=self.sr, tracks=tracks, eco=self.eco,
                    master_fx=[s.to_dict() if s else None for s in self.master_fx],
                    master_db=self.master_db, tape_engine=self.tape_engine,
                    tape={k: getattr(self, k) for k in self.TAPE_DEFAULTS},
-                   bpm=self.bpm, metro=self.metro, loop=self.loop,
+                   bpm=self.bpm, metro=self.metro, metro_db=self.metro_db, metro_sound=self.metro_sound,
+                   loop=self.loop,
                    loc_a=self.loc_a, loc_b=self.loc_b, monitor=self.monitor)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(doc, f, indent=2, ensure_ascii=False)
@@ -1001,6 +1045,8 @@ class Engine:
                 self.tape_engine = eng
             self.bpm = float(doc.get("bpm", 120))
             self.metro = bool(doc.get("metro", False))
+            self.metro_db = float(doc.get("metro_db", self.metro_db))
+            self.metro_sound = doc.get("metro_sound", self.metro_sound)
             self.loop = bool(doc.get("loop", False))
             self.loc_a = float(doc.get("loc_a", 0))
             self.loc_b = float(doc.get("loc_b", 0))

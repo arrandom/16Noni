@@ -38,6 +38,25 @@ is compensated in the recording position.
 - The plug-ins of muted tracks don't run (handy when you record on a muted track and listen
   through your interface's direct monitoring). Pre-record inserts are never bypassed.
 
+## Desktop audio
+Set a track's input to **Desktop** (both channels mixed to mono), **Desktop L** or **Desktop R**
+to record what Windows is playing (a browser, a player, another program). Arm and record as
+usual: no audio interface input is needed.
+- The source is the Windows default output; another playback device can be picked in
+  Audio → Audio settings → *Desktop audio from*.
+- A desktop track is never monitored (you already hear the desktop), and while it records its
+  old tape stays quiet.
+- If 16Nøni plays through the same device you capture, its own sound (tape and click) ends
+  up in the recording as well: play 16Nøni through another device or through ASIO, or keep
+  the other tracks muted while you record the desktop.
+- Capture runs only while a desktop track is armed.
+
+## Metronome
+**CLICK** (or `C`) turns it on. Next to it: the sound (Beep, Click, Woodblock, Cowbell, Hi-hat,
+Rimshot — choosing one plays it once), its volume knob, the tempo and **TAP**: tap it (or `T`)
+in time at least twice and the tempo follows the last taps. The first beat of each bar is
+accented. Sound and volume are kept with the session and remembered for new sessions.
+
 ## MIDI (instruments printed to tape)
 1. Set the track's input to **MIDI**: a **♪** slot appears under it. Click it to load a VST3
    instrument (right-click: edit, bypass, replace, remove).
@@ -111,12 +130,17 @@ custom colour.
 | ← / → | Rewind / fast forward |
 | Home | Return to zero |
 | L / C | Loop A–B / click |
+| T | Tap tempo |
 | Ctrl+S / Ctrl+O / Ctrl+E | Save / open / export mixdown |
 
 Knobs: drag up/down (Shift = fine), mouse wheel, double-click = default.
 Right-click a channel number to import a WAV, export the track or erase it.
 
 ## Files
-- Session: `name.16n` plus a `name_tracks` folder with one 32-bit float WAV per track.
+- Session (as in Studio One): saving "Song" creates a folder `Song` with `Song.16n` in it and
+  a `Tracks` subfolder holding one 32-bit float WAV per recorded track, named after the track
+  (`01 Guitar.wav`…). Saving again updates those files; renamed or erased tracks' old files
+  are removed. Sessions saved by older versions open as before and move to this layout the
+  next time they are saved.
 - Export mixdown: 24-bit stereo WAV with tape character and inserts (whole tape or A–B only).
 - Export stems: one 24-bit WAV per recorded track (raw audio, no inserts).
