@@ -4,6 +4,7 @@ import collections
 import math
 import os
 import threading
+import time
 
 import numpy as np
 
@@ -262,11 +263,8 @@ class Engine:
         self.lock = threading.RLock()
         self.master_fx = [None] * fxmod.MAX_SLOTS
         self.rendering = False
-        # tape engine: "builtin", "chow_mix" (CHOW once on the mix) or "chow_tracks" (one per track)
-        self.chow_path = tapemod.find_chow(fxmod.default_vst3_dirs())
-        self.tape_engine = "chow_mix" if self.chow_path else "builtin"
-        self.chow_mix = None
-        self.chow_track = [None] * NUM_TRACKS
+        # tape engine: "builtin" (once on the mix) or "builtin_tracks" (on every track)
+        self.tape_engine = "builtin"
         self.eco = False              # Eco: while recording, tape simulation off and plug-ins in low latency
         self.pre_enabled = False      # pre-record insert slots in use (Options menu)
         self.auto_bypass = True       # skip insert chains that have no audio going through them
@@ -275,7 +273,8 @@ class Engine:
         self.midi_q = collections.deque(maxlen=4096)
         self._midi_live = {}
         self.lat_out = 0
-        self._chow_cache = {}
+        self.load = 0.0               # audio engine load: processing time / block time
+        self.load_peak = 0.0          # highest load since the UI last read it
         # winding: speed follows an S-curve up to wind_max, and brakes smoothly
         self.wind_max = 20.0
         self.wind_rise = 3.2          # seconds to reach full winding speed
@@ -346,6 +345,7 @@ class Engine:
     def _cb(self, indata, outdata, frames, status):
         if status:
             self.xruns += 1
+        t0 = time.perf_counter()
         try:
             out = self.process(indata, frames)
             if outdata.shape[1] == 1:
@@ -356,6 +356,10 @@ class Engine:
         except Exception as e:  # mai far cadere lo stream
             self.last_error = repr(e)
             outdata.fill(0)
+        ld = (time.perf_counter() - t0) * self.sr / max(1, frames)
+        self.load += (ld - self.load) * 0.1
+        if ld > self.load_peak:
+            self.load_peak = ld
 
     # --------------------------------------------------------------- trasporto
     @property
@@ -383,16 +387,7 @@ class Engine:
     def chain_latency(slots):
         return sum(s.latency for s in slots if s is not None)
 
-    # ----------------------------------------------------------- CHOW tape engine
-    @staticmethod
-    def _plugin_latency(p):
-        if p is None:
-            return 0
-        try:
-            return max(0, int(p.reported_latency_samples or 0))
-        except Exception:
-            return 0
-
+    # ----------------------------------------------------------- tape engine
     @property
     def eco_active(self):
         return self.eco and self.recording
@@ -403,37 +398,10 @@ class Engine:
 
     @property
     def per_track_tape(self):
-        return self.tape_engine in ("builtin_tracks", "chow_tracks")
+        return self.tape_engine == "builtin_tracks"
 
     def master_latency(self):
-        lat = self.chain_latency(self.master_fx)
-        if self.tape_engine == "chow_mix" and self.tape_on:
-            lat += self._plugin_latency(self.chow_mix)
-        return lat
-
-    def chow_instances(self):
-        out = [self.chow_mix] + list(self.chow_track)
-        return [p for p in out if p is not None]
-
-    def apply_tape_params(self):
-        """Pushes the tape knobs to every CHOW instance (called from the UI thread)."""
-        if self.chow_mix is not None:
-            s = tapemod.chow_settings(self.sat, self.age, self.damage)
-            tapemod.apply_chow(self.chow_mix, s, self._chow_cache.setdefault(id(self.chow_mix), {}))
-        for tr, p in zip(self.tracks, self.chow_track):
-            if p is not None:  # each track slightly different, like the channels of a real machine
-                v = tr.var
-                s = tapemod.chow_settings(min(1.0, self.sat * v.sat), min(1.0, self.age * v.age),
-                                          min(1.0, self.damage * v.damage))
-                tapemod.apply_chow(p, s, self._chow_cache.setdefault(id(p), {}))
-
-    def _chow(self, p, x):
-        try:
-            return np.asarray(p.process(np.ascontiguousarray(x, dtype=F32), self.sr, reset=False), dtype=F32)
-        except Exception as e:
-            self.last_error = f"CHOW Tape: {e}"
-            self.tape_engine = "builtin"
-            return x
+        return self.chain_latency(self.master_fx)
 
     # ----------------------------------------------------- latency measurement
     def start_measure(self, in_ch):
@@ -715,11 +683,6 @@ class Engine:
                 s.plugin.reset()
             except Exception:
                 pass
-        for p in self.chow_instances():
-            try:
-                p.reset()
-            except Exception:
-                pass
 
     def _click(self, pos, n):
         sr = self.sr
@@ -746,23 +709,19 @@ class Engine:
         """Reads one track off the tape. Per-track tape modes give every track its own
         wow/flutter curve and slightly different saturation/age/damage/hiss."""
         sr, v = self.sr, tr.var
-        chow = self.chow_track[tr.idx] if (per_track and self.tape_engine == "chow_tracks") else None
         if per_track:
             offs = bus.track_wf(tr).offsets(n, sr, self.wow * v.wow, self.flutter * v.flutter, self.damage * v.damage)
             idx = np.maximum(base + offs, 0)
-        lat = self.chain_latency(tr.fx) + self._plugin_latency(chow)
+        lat = self.chain_latency(tr.fx)
         # plug-in delay compensation: the tape is read ahead by the chain's latency
         sig = tr.tape.read_interp(idx + lat * self.speed if lat else idx)
         if not per_track:
             return sig
         x = sig if sig.ndim == 2 else sig[None, :]
         tp = bus.track_tp(tr)
-        if chow is not None:
-            x = self._chow(chow, x)
-        elif self.tape_engine == "builtin_tracks":
-            x = tp.saturate(x, sr, min(1.0, self.sat * v.sat), v.bias)
-            x = tp.age_loss(x, sr, min(1.2, self.age * v.age))
-            x = tp.damage(x, sr, min(1.0, self.damage * v.damage))
+        x = tp.saturate(x, sr, min(1.0, self.sat * v.sat), v.bias)
+        x = tp.age_loss(x, sr, min(1.2, self.age * v.age))
+        x = tp.damage(x, sr, min(1.0, self.damage * v.damage))
         # every track carries its own hiss (16 tracks add up, as on a real multitrack)
         x = tp.add_hiss(x, sr, self.hiss * v.hiss, self.age, scale=0.35)
         return x if sig.ndim == 2 else x[0]
@@ -778,6 +737,8 @@ class Engine:
         pre-record inserts when they are in use. Used for both monitoring and recording."""
         live = {}
         for tr in self.tracks:
+            # pre-record inserts run only on armed tracks (ECO or not): elsewhere they sleep
+            self._mark_idle(tr.pre, not (tr.armed and self.pre_enabled))
             if not tr.armed:
                 continue
             if tr.source == "midi":
@@ -837,22 +798,17 @@ class Engine:
         self._midi_live = live
 
     def _tape_bus(self, L, R, n, bus, playing):
-        """Tape character on the mix: CHOW (if chosen) or the built-in model, plus hiss."""
+        """Tape character on the mix (built-in model), plus hiss."""
         x = np.stack([L, R])
-        eng = self.tape_engine
         if not self.tape_on or self.per_track_tape:
-            # Eco recording: no tape at all. Per-track modes: the tape was applied on each track.
+            # Eco recording: no tape at all. Per-track mode: the tape was applied on each track.
             return L, R
-        if eng == "chow_mix" and self.chow_mix is not None:
-            x = self._chow(self.chow_mix, x)
-        elif eng == "builtin" or (eng == "chow_mix" and self.chow_mix is None):
-            x = bus.tp.saturate(x, self.sr, self.sat)
+        x = bus.tp.saturate(x, self.sr, self.sat)
         if playing:
             x = bus.tp.add_hiss(x, self.sr, self.hiss, self.age)
-        if eng == "builtin" or (eng == "chow_mix" and self.chow_mix is None):
-            x = bus.tp.age_loss(x, self.sr, self.age)
-            if playing:
-                x = bus.tp.damage(x, self.sr, self.damage)
+        x = bus.tp.age_loss(x, self.sr, self.age)
+        if playing:
+            x = bus.tp.damage(x, self.sr, self.damage)
         if x.shape[0] == 1:
             x = np.vstack([x, x])
         return np.ascontiguousarray(x[0], dtype=F32), np.ascontiguousarray(x[1], dtype=F32)
@@ -1035,7 +991,7 @@ class Engine:
 
     def save_session(self, path):
         """Writes <folder>/<name>.16n and the audio of every track in <folder>/Tracks
-        (the folder layout is chosen by the UI, like Studio One: one folder per session)."""
+        (the folder layout is chosen by the UI: one folder per session)."""
         folder = os.path.join(os.path.dirname(os.path.abspath(path)), "Tracks")
         os.makedirs(folder, exist_ok=True)
         tracks = []
@@ -1048,11 +1004,7 @@ class Engine:
                 fname = "Tracks/" + os.path.basename(target)
                 wavio.write_wav(target, tr.tape.to_array(), self.sr, bits=32)
                 written.add(os.path.basename(target).lower())
-            tracks.append(dict(name=tr.name, fader_db=tr.fader_db, pan=tr.pan, mute=tr.mute,
-                               solo=tr.solo, inputs=list(tr.inputs), file=fname, source=tr.source,
-                               instrument=tr.inst[0].to_dict() if tr.inst[0] else None,
-                               fx=[s.to_dict() if s else None for s in tr.fx],
-                               pre=[s.to_dict() if s else None for s in tr.pre]))
+            tracks.append(fname)
         # files of this session's tracks that are now stale (track renamed or erased)
         for fn in os.listdir(folder):
             low = fn.lower()
@@ -1062,21 +1014,48 @@ class Engine:
                     os.remove(os.path.join(folder, fn))
                 except OSError:
                     pass
-        doc = dict(app="16Noni", version=4, sr=self.sr, tracks=tracks, eco=self.eco,
-                   master_fx=[s.to_dict() if s else None for s in self.master_fx],
-                   master_db=self.master_db, tape_engine=self.tape_engine,
-                   tape={k: getattr(self, k) for k in self.TAPE_DEFAULTS},
-                   mono=self.mono, bpm=self.bpm, metro=self.metro, metro_db=self.metro_db, metro_sound=self.metro_sound,
-                   loop=self.loop,
-                   loc_a=self.loc_a, loc_b=self.loc_b, monitor=self.monitor)
+        doc = self.settings_doc()
+        for td, fname in zip(doc["tracks"], tracks):
+            td["file"] = fname
+        doc.update(sr=self.sr, loop=self.loop, loc_a=self.loc_a, loc_b=self.loc_b)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(doc, f, indent=2, ensure_ascii=False)
         self.dirty = False
 
+    def settings_doc(self):
+        """Everything about the session except its audio: track names, inputs, mixer, inserts,
+        tape character, metronome. A session preset is exactly this."""
+        tracks = [dict(name=tr.name, fader_db=tr.fader_db, pan=tr.pan, mute=tr.mute,
+                       solo=tr.solo, inputs=list(tr.inputs), source=tr.source,
+                       instrument=tr.inst[0].to_dict() if tr.inst[0] else None,
+                       fx=[s.to_dict() if s else None for s in tr.fx],
+                       pre=[s.to_dict() if s else None for s in tr.pre]) for tr in self.tracks]
+        return dict(app="16Noni", version=4, tracks=tracks, eco=self.eco,
+                    master_fx=[s.to_dict() if s else None for s in self.master_fx],
+                    master_db=self.master_db, tape_engine=self.tape_engine,
+                    tape={k: getattr(self, k) for k in self.TAPE_DEFAULTS},
+                    mono=self.mono, bpm=self.bpm, metro=self.metro, metro_db=self.metro_db,
+                    metro_sound=self.metro_sound, monitor=self.monitor)
+
+    def save_preset(self, path):
+        doc = self.settings_doc()
+        doc["preset"] = True
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(doc, f, indent=2, ensure_ascii=False)
+
+    def load_preset(self, path, vst_loader=None, inst_loader=None):
+        """Applies a session preset (or the settings of a session file) to this session:
+        the recorded audio and the locators stay as they are."""
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+        return self._apply_doc(doc, None, vst_loader, inst_loader, keep_audio=True)
+
     def load_session(self, path, vst_loader=None, inst_loader=None):
         with open(path, encoding="utf-8") as f:
             doc = json.load(f)
-        root = os.path.dirname(path)
+        return self._apply_doc(doc, os.path.dirname(path), vst_loader, inst_loader, keep_audio=False)
+
+    def _apply_doc(self, doc, root, vst_loader, inst_loader, keep_audio):
         new_tracks = [Track(i) for i in range(NUM_TRACKS)]
         warnings = []
         for tr, td in zip(new_tracks, doc.get("tracks", [])):
@@ -1107,7 +1086,7 @@ class Engine:
                     tr.pre[j] = fxmod.slot_from_dict(sd_, vst_loader or fxmod.load_vst3)
                 except Exception as e:
                     warnings.append(f"{tr.name}, pre-record insert {j + 1}: {e}")
-            if td.get("file"):
+            if td.get("file") and not keep_audio:
                 fp = os.path.join(root, td["file"])
                 try:
                     x, fsr = wavio.read_wav(fp)
@@ -1122,6 +1101,9 @@ class Engine:
                 warnings.append(f"Master, insert {j + 1}: {e}")
         self.stop()
         with self.lock:
+            if keep_audio:
+                for new, old in zip(new_tracks, self.tracks):
+                    new.tape, new.var = old.tape, old.var
             self.tracks = new_tracks
             self.master_fx = master_fx
             for k, v in doc.get("tape", {}).items():
@@ -1129,20 +1111,23 @@ class Engine:
                     setattr(self, k, float(v))
             self.eco = bool(doc.get("eco", False))
             eng = doc.get("tape_engine", self.tape_engine)
-            if eng in ("builtin", "builtin_tracks", "chow_mix", "chow_tracks") and (eng.startswith("builtin") or self.chow_path):
-                self.tape_engine = eng
+            # sessions from versions with the CHOW engines keep their mix / per-track choice
+            self.tape_engine = "builtin_tracks" if eng in ("builtin_tracks", "chow_tracks") else "builtin"
             self.bpm = float(doc.get("bpm", 120))
             self.metro = bool(doc.get("metro", False))
             self.mono = bool(doc.get("mono", False))
             self.metro_db = float(doc.get("metro_db", self.metro_db))
             self.metro_sound = doc.get("metro_sound", self.metro_sound)
-            self.loop = bool(doc.get("loop", False))
-            self.loc_a = float(doc.get("loc_a", 0))
-            self.loc_b = float(doc.get("loc_b", 0))
             self.monitor = doc.get("monitor", "auto")
-            self.pos = 0.0
-            self.undo = []
-        self.dirty = False
+            if keep_audio:
+                self.dirty = True
+            else:
+                self.loop = bool(doc.get("loop", False))
+                self.loc_a = float(doc.get("loc_a", 0))
+                self.loc_b = float(doc.get("loc_b", 0))
+                self.pos = 0.0
+                self.undo = []
+                self.dirty = False
         return warnings
 
     def _wav_to_tape(self, x, fsr):
