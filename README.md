@@ -31,13 +31,16 @@ is compensated in the recording position.
 
 **ECO** (next to the transport): for the lowest latency while recording.
 - During recording the whole tape simulation is off (saturation, wow, flutter, hiss, age,
-  damage, CHOW); it comes back as soon as recording stops. The state display shows `● ECO`.
+  damage); it comes back as soon as recording stops. The state display shows `● ECO`.
 - As soon as a track is armed, the plug-ins on armed tracks and on the master switch to their
   low-latency settings when they have them (low/zero-latency or live mode, look-ahead off,
   oversampling off, minimum phase…). Plug-ins that still add delay are bypassed while armed.
   Everything goes back as it was when you disarm or turn ECO off.
 - The plug-ins of muted tracks don't run (handy when you record on a muted track and listen
-  through your interface's direct monitoring). Pre-record inserts are never bypassed.
+  through your interface's direct monitoring). Pre-record inserts are never bypassed on armed
+  tracks.
+- Pre-record inserts only run on armed tracks (with or without ECO): on the other tracks they
+  sleep and use no CPU (their slots show `◦`).
 
 ## Desktop audio
 Set a track's input to **Desktop** to record what Windows is playing (a browser, a player,
@@ -118,25 +121,29 @@ It also applies to the mixdown export while it is on, and is saved with the sess
 ## Look
 Options → Accent colour changes the accent (amber by default) everywhere, with presets or any
 custom colour.
-The channel strips and the master (as wide as a track) share the window's width (faders and meters get a little thicker as they
-widen), up to a maximum: on very large screens the mixer stays centred instead of stretching.
+The channel strips and the master (as wide as a track) share the window's width (faders and
+meters get a little thicker as they widen), up to a maximum: on very large screens the mixer
+stays centred instead of stretching.
+
+**Performance meter** (Options → Performance meter, on by default): the CPU bar at the right of
+the status line shows how much of each audio buffer's time is spent computing it (green, then
+yellow above 60%, red above 85%), with a short peak mark. Close to 100% means dropouts.
 
 ## Tape character
-- **Engine:** *Built-in (mix)* is 16Nøni's own model on the mix. *Built-in (per track)*
-  runs it on every track, like a real multitrack. *CHOW (mix)* and *CHOW (per track)* use
-  the CHOW Tape Model plug-in (if installed); per track uses about 0.3 ms of CPU per track per block.
+- **Applied on:** *Mix* runs 16Nøni's tape model once on the whole mix. *Every track* runs it
+  on each track, like a real multitrack (a bit more CPU).
 - **Per track:** the knobs control all the tracks, but each track has its own hidden values
   that are slightly different (saturation, bias, age, damage, hiss, each 2–10% up or down), and its own
   wow and flutter with different speeds and curves, as no two channels of a machine are
   aligned alike. A knob at 0 stays at 0 on every track.
 - **Saturation** drives the tape harder (input gain into the tape, level kept steady at
   –18 dBFS; louder parts compress and distort more, like real tape).
-- **Wow / Flutter** move the tape (in the mix modes all tracks together): slow drifting wow and
+- **Wow / Flutter** move the tape (with *Mix*, all tracks together): slow drifting wow and
   capstan flutter (9/18/27 Hz). Around 15% is subtle, 50% is clearly seasick.
 - **Hiss** is calibrated in dB: 2% ≈ –89 dBFS, 10% ≈ –77, 25% ≈ –64, 50% ≈ –50, 100% ≈ –29 dBFS
   (per track: each track with audio adds its own hiss, about +3 dB in total with 16 tracks).
 - **Age** is tape and head wear: treble loss from gap/spacing, head bump, slower tape.
-- **Damage** is worn oxide: level wander and soft dropouts that lose treble first (CHOW: degrade + chew).
+- **Damage** is worn oxide: level wander and soft dropouts that lose treble first.
 - Winding (← / →) speeds up gradually and settles at 20x; Stop brakes smoothly.
 
 ## Dropouts
@@ -148,22 +155,34 @@ pick a larger buffer in Audio → Audio settings or use ECO while recording.
 | Key | Action |
 |---|---|
 | Space | Play / stop |
-| R | Record / punch |
+| R / Num * | Record / punch |
 | ← / → | Rewind / fast forward |
-| Home | Return to zero |
+| 0 / Num 0 | Return to zero |
 | L / C | Loop A–B / click |
 | T | Tap tempo |
-| Ctrl+S / Ctrl+O / Ctrl+E | Save / open / export mixdown |
+| Ctrl+Z | Undo last take |
+| Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+E | New / open / save / export mixdown |
+
+Options → Keyboard shortcuts changes them (two keys per action, with Ctrl, Alt or Shift if
+you like; locators, ECO and MONO can get one too). Your choices are remembered, like the
+accent colour; *Reset to defaults* brings these back.
 
 Knobs: drag up/down (Shift = fine), mouse wheel, double-click = default.
 Right-click a channel number to import a WAV, export the track or erase it.
 
 ## Files
-- Session (as in Studio One): saving "Song" creates a folder `Song` with `Song.16n` in it and
+- Session: saving "Song" creates a folder `Song` with `Song.16n` in it and
   a `Tracks` subfolder holding one 32-bit float WAV per recorded track (mono, or stereo for
   stereo tracks), named after the track
   (`01 Guitar.wav`…). Saving again updates those files; renamed or erased tracks' old files
   are removed. Sessions saved by older versions open as before and move to this layout the
   next time they are saved.
+- Session presets (File → Session presets): *Save current settings as preset* stores track
+  names, inputs, faders, pans, mute/solo, inserts (with their settings), pre-record inserts,
+  instruments, master, tape character and metronome, without any audio, in
+  `DocumentsNoni Presets` (`.16np`). Picking a preset applies it to the open session; the
+  recorded audio and the locators stay. *Load settings from a file* also takes the settings
+  of any `.16n` session. Your own preferences (accent colour, audio device, shortcuts…) are
+  not part of presets: they are kept per user anyway.
 - Export mixdown: 24-bit stereo WAV with tape character and inserts (whole tape or A–B only).
 - Export stems: one 24-bit WAV per recorded track (raw audio, no inserts).

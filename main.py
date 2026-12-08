@@ -26,7 +26,6 @@ import fx
 import metronome
 import midi
 import plugindb
-import tape
 import wavio
 import winutil
 from engine import NUM_TRACKS, PRE_SLOTS, Engine, sd
@@ -34,6 +33,70 @@ from engine import NUM_TRACKS, PRE_SLOTS, Engine, sd
 APP = "16Nøni"
 SESSION_EXT = ".16n"
 CONFIG_PATH = os.environ.get("NONI_CONFIG") or os.path.join(os.path.expanduser("~"), ".16noni.json")
+PRESET_EXT = ".16np"
+PRESET_DIR = os.environ.get("NONI_PRESETS") or os.path.join(os.path.expanduser("~"), "Documents", "16Noni Presets")
+
+# Keyboard shortcuts: (action, label, default keys). A key is a Tk keysym, optionally with
+# "Control-", "Alt-" or "Shift-" in front ("space", "0", "KP_0", "Control-s").
+SHORTCUTS = [
+    ("play", "Play / stop", ["space"]),
+    ("record", "Record", ["r", "KP_Multiply"]),
+    ("rtz", "Return to zero", ["0", "KP_0"]),
+    ("rew", "Rewind", ["Left"]),
+    ("ff", "Fast forward", ["Right"]),
+    ("loop", "Loop A–B on / off", ["l"]),
+    ("metro", "Click on / off", ["c"]),
+    ("tap", "Tap tempo", ["t"]),
+    ("set_a", "Set locator A", []),
+    ("set_b", "Set locator B", []),
+    ("goto_a", "Go to A", []),
+    ("goto_b", "Go to B", []),
+    ("eco", "ECO on / off", []),
+    ("mono", "MONO on / off", []),
+    ("undo", "Undo last take", ["Control-z"]),
+    ("new", "New session", ["Control-n"]),
+    ("open", "Open session", ["Control-o"]),
+    ("save", "Save session", ["Control-s"]),
+    ("export", "Export mixdown", ["Control-e"]),
+]
+KEY_NAMES = {"space": "Space", "Left": "←", "Right": "→", "Up": "↑", "Down": "↓", "Return": "Enter",
+             "KP_Enter": "Num Enter", "KP_Multiply": "Num *", "KP_Add": "Num +", "KP_Subtract": "Num −",
+             "KP_Divide": "Num /", "KP_Decimal": "Num .", "Prior": "Page Up", "Next": "Page Down",
+             "BackSpace": "Backspace", "Escape": "Esc"}
+# Windows reports numpad keys with the keysym of the character ("0", "asterisk"…): they are
+# told apart by their virtual-key code
+WIN_NUMPAD = {**{96 + i: f"KP_{i}" for i in range(10)}, 106: "KP_Multiply", 107: "KP_Add",
+              109: "KP_Subtract", 110: "KP_Decimal", 111: "KP_Divide"}
+KP_ALIASES = {"KP_Insert": "KP_0", "KP_End": "KP_1", "KP_Down": "KP_2", "KP_Next": "KP_3", "KP_Left": "KP_4",
+              "KP_Begin": "KP_5", "KP_Right": "KP_6", "KP_Home": "KP_7", "KP_Up": "KP_8", "KP_Prior": "KP_9",
+              "KP_Delete": "KP_Decimal"}  # numpad keys with Num Lock off (other systems)
+MODIFIER_KEYS = {"Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Caps_Lock", "Num_Lock",
+                 "Win_L", "Win_R", "Meta_L", "Meta_R", "App", "ISO_Level3_Shift"}
+
+
+def key_label(k):
+    parts = k.split("-")
+    mods, sym = parts[:-1], parts[-1]
+    if sym.startswith("KP_") and sym[3:].isdigit():
+        name = "Num " + sym[3:]
+    else:
+        name = KEY_NAMES.get(sym, sym.upper() if len(sym) == 1 else sym)
+    return "+".join([{"Control": "Ctrl"}.get(m, m) for m in mods] + [name])
+
+
+def key_from_event(ev):
+    """The shortcut string for a key press (None for a modifier key alone)."""
+    sym = ev.keysym
+    if sym in MODIFIER_KEYS or not sym:
+        return None
+    if sys.platform == "win32" and ev.keycode in WIN_NUMPAD:
+        sym = WIN_NUMPAD[ev.keycode]
+    sym = KP_ALIASES.get(sym, sym)
+    alt = 0x20000 if sys.platform == "win32" else 0x8
+    mods = [m for m, bit in (("Control", 0x4), ("Alt", alt), ("Shift", 0x1)) if ev.state & bit]
+    if len(sym) == 1 and sym.isalpha():
+        sym = sym.lower()
+    return "-".join(mods + [sym])
 
 C = dict(bg="#171513", panel="#221f1b", panel2="#2f2a24", line="#403a33", text="#eadfc8",
          dim="#958a77", amber="#f2a63b", red="#e2432d", green="#86c351", yellow="#e5c33c",
@@ -292,6 +355,12 @@ def make_fader(master, command, length=150):
                   sliderrelief="raised", command=lambda v: command(float(v)), cursor="hand2")
     sc.bind("<Double-Button-1>", lambda e: (sc.set(0), "break")[1])
     sc.bind("<MouseWheel>", lambda e: sc.set(sc.get() + (0.5 if e.delta > 0 else -0.5)))
+    # Tk sinks the slider while it is dragged (its light edge flips to the bottom): a tag
+    # handled right after Tk's own bindings puts the raised look back at once.
+    tags = list(sc.bindtags())
+    tags.insert(tags.index("Scale") + 1, "FaderLook")
+    sc.bindtags(tuple(tags))
+    sc.bind_class("FaderLook", "<ButtonPress-1>", lambda e: e.widget.configure(sliderrelief="raised"))
     return sc
 
 
@@ -1203,21 +1272,29 @@ class App:
                      font=(FONT, 8, "bold"))
         st.map("N.Treeview.Heading", background=[("active", C["panel2"])])
 
+    def _hint(self, action):
+        keys = self.shortcuts.get(action) or []
+        return key_label(keys[0]) if keys else ""
+
     def _menu(self):
         m = tk.Menu(self.root)
         f = tk.Menu(m, tearoff=0)
-        f.add_command(label="New session", command=self.new_session, accelerator="Ctrl+N")
-        f.add_command(label="Open session…", command=self.open_session, accelerator="Ctrl+O")
-        f.add_command(label="Save", command=self.save_session, accelerator="Ctrl+S")
+        f.add_command(label="New session", command=self.new_session, accelerator=self._hint("new"))
+        f.add_command(label="Open session…", command=self.open_session, accelerator=self._hint("open"))
+        f.add_command(label="Save", command=self.save_session, accelerator=self._hint("save"))
         f.add_command(label="Save as…", command=lambda: self.save_session(True))
         f.add_separator()
-        f.add_command(label="Export mixdown (stereo WAV)…", command=self.export_mix, accelerator="Ctrl+E")
+        pm = tk.Menu(f, tearoff=0)
+        pm.configure(postcommand=lambda: self._fill_presets(pm))
+        f.add_cascade(label="Session presets", menu=pm)
+        f.add_separator()
+        f.add_command(label="Export mixdown (stereo WAV)…", command=self.export_mix, accelerator=self._hint("export"))
         f.add_command(label="Export all tracks (stems)…", command=self.export_stems)
         f.add_separator()
         f.add_command(label="Quit", command=self.quit)
         m.add_cascade(label="File", menu=f)
         ed = tk.Menu(m, tearoff=0)
-        ed.add_command(label="Undo last take", command=self.undo, accelerator="Ctrl+Z")
+        ed.add_command(label="Undo last take", command=self.undo, accelerator=self._hint("undo"))
         m.add_cascade(label="Edit", menu=ed)
         a = tk.Menu(m, tearoff=0)
         a.add_command(label="Audio settings…", command=self.audio_dialog)
@@ -1240,6 +1317,10 @@ class App:
         acc.add_separator()
         acc.add_command(label="Custom…", command=self.custom_accent)
         o.add_cascade(label="Accent colour", menu=acc)
+        self.perf_var = tk.BooleanVar(value=self.cfg.get("perf_meter", True))
+        o.add_checkbutton(label="Performance meter (status bar)", variable=self.perf_var,
+                          command=self.toggle_perf_meter)
+        o.add_command(label="Keyboard shortcuts…", command=self.shortcuts_dialog)
         m.add_cascade(label="Options", menu=o)
         h = tk.Menu(m, tearoff=0)
         h.add_command(label="Controls and shortcuts", command=self.help)
@@ -1263,15 +1344,13 @@ class App:
         hdr = tk.Frame(kf, bg=C["panel"])
         hdr.pack(fill="x", padx=8, pady=(8, 2))
         tk.Label(hdr, text="TAPE CHARACTER", bg=C["panel"], fg=C["dim"], font=(FONT, 8, "bold")).pack(side="left")
-        self.eng_map = {"Built-in (mix)": "builtin", "Built-in (per track)": "builtin_tracks",
-                        "CHOW (mix)": "chow_mix", "CHOW (per track)": "chow_tracks"}
+        self.eng_map = {"Mix": "builtin", "Every track": "builtin_tracks"}
         self.eng_var = tk.StringVar()
-        eng_cb = ttk.Combobox(hdr, textvariable=self.eng_var, width=18, state="readonly", style="N.TCombobox",
-                              font=(FONT, 8), values=list(self.eng_map) if e.chow_path else list(self.eng_map)[:2])
+        eng_cb = ttk.Combobox(hdr, textvariable=self.eng_var, width=12, state="readonly", style="N.TCombobox",
+                              font=(FONT, 8), values=list(self.eng_map))
         eng_cb.pack(side="right")
         eng_cb.bind("<<ComboboxSelected>>", self._engine_changed)
-        tk.Label(hdr, text="ENGINE", bg=C["panel"], fg=C["dim"], font=(FONT, 7, "bold")).pack(side="right", padx=4)
-        self._chow_job = None
+        tk.Label(hdr, text="APPLIED ON", bg=C["panel"], fg=C["dim"], font=(FONT, 7, "bold")).pack(side="right", padx=4)
         grid = tk.Frame(kf, bg=C["panel"])
         grid.pack(padx=8)
         pct = lambda v: f"{v * 100:.0f}%"
@@ -1416,8 +1495,26 @@ class App:
         self.m_db.pack(pady=(0, 3))
         self.root.after(300, self._align_master)
 
-        self.status = tk.Label(self.root, text="", bg=C["black"], fg=C["dim"], anchor="w", font=(FONT, 8), padx=8)
-        self.status.pack(fill="x", side="bottom", before=mix)
+        sb = tk.Frame(self.root, bg=C["black"])
+        sb.pack(fill="x", side="bottom", before=mix)
+        self.perf = tk.Frame(sb, bg=C["black"])
+        tk.Label(self.perf, text="CPU", bg=C["black"], fg=C["dim"], font=(FONT, 7, "bold")).pack(side="left", padx=(10, 4))
+        self.perf_w, self.perf_h = int(110 * UI), int(8 * UI)
+        self.perf_cv = tk.Canvas(self.perf, width=self.perf_w, height=self.perf_h, bg="#0d0c0b",
+                                 highlightthickness=1, highlightbackground=C["line"])
+        self.perf_cv.pack(side="left")
+        self.perf_bar = self.perf_cv.create_rectangle(0, 0, 0, self.perf_h + 2, fill=C["green"], width=0)
+        self.perf_pk = self.perf_cv.create_line(-5, 0, -5, self.perf_h + 2, fill=C["text"])
+        self.perf_lbl = tk.Label(self.perf, text="", bg=C["black"], fg=C["dim"], font=(MONO, 8), width=5, anchor="e")
+        self.perf_lbl.pack(side="left", padx=(2, 8))
+        tip = "Audio engine load: the share of each audio buffer's time spent computing it. Near 100% → dropouts."
+        for w in self.perf.winfo_children() + [self.perf]:
+            w.bind("<Enter>", lambda ev: self.flash_status(tip))
+        self._perf_hold = (0.0, 0.0)
+        self.status = tk.Label(sb, text="", bg=C["black"], fg=C["dim"], anchor="w", font=(FONT, 8), padx=8)
+        if self.perf_var.get():
+            self.perf.pack(side="right")
+        self.status.pack(side="left", fill="x", expand=True)
 
     # ---------------------------------------------------- smooth resizing
     STRIP_MAX = 120  # widest a channel strip gets (x UI scale), so huge screens don't stretch it
@@ -1482,34 +1579,182 @@ class App:
         for m in self.m_meters:
             m.resize(m.h, mw)
 
+    @property
+    def shortcuts(self):
+        """{action: [keys]}: the defaults, with the user's own choices (saved in the config)."""
+        sc = getattr(self, "_shortcuts", None)
+        if sc is None:
+            sc = {a: list(keys) for a, _l, keys in SHORTCUTS}
+            for a, keys in (self.cfg.get("shortcuts") or {}).items():
+                if a in sc and isinstance(keys, list):
+                    sc[a] = [k for k in keys if isinstance(k, str)][:2]
+            self._shortcuts = sc
+        return sc
+
+    def _actions(self):
+        return {"play": self.toggle_play, "record": self.record, "rtz": self.rtz,
+                "rew": lambda: self.wind(-1), "ff": lambda: self.wind(1), "loop": self.toggle_loop,
+                "metro": self.toggle_metro, "tap": self.tap_tempo,
+                "set_a": lambda: self.set_loc("a"), "set_b": lambda: self.set_loc("b"),
+                "goto_a": lambda: self.goto_loc("a"), "goto_b": lambda: self.goto_loc("b"),
+                "eco": self.toggle_eco, "mono": self.toggle_mono, "undo": self.undo,
+                "new": self.new_session, "open": self.open_session, "save": self.save_session,
+                "export": self.export_mix}
+
     def _keys(self):
-        r = self.root
+        """One handler for every key press: the key is named exactly as the shortcuts dialog
+        records it, then looked up."""
+        self._keymap = {k: a for a, keys in self.shortcuts.items() for k in keys}
+        if not getattr(self, "_keys_bound", False):
+            self.root.bind("<KeyPress>", self._on_key)
+            self.root.bind_all("<Button-1>", self._unfocus, add="+")
+            self._keys_bound = True
 
-        def guard(fn):
-            def h(ev):
-                if isinstance(ev.widget, (str, tk.Entry, tk.Spinbox)):
-                    return None
-                fn()
+    def _on_key(self, ev):
+        k = key_from_event(ev)
+        if k is None:
+            return None
+        action = self._keymap.get(k)
+        if action is None and k.startswith("Shift-"):  # R with Shift (or Caps Lock) is still R
+            k = k[len("Shift-"):]
+            action = self._keymap.get(k)
+        if action is None:
+            return None
+        # plain keys don't fire while typing in a text field; Ctrl/Alt ones always do
+        if not ("Control-" in k or "Alt-" in k) and isinstance(ev.widget, (str, tk.Entry, tk.Spinbox)):
+            return None
+        fn = self._actions().get(action)
+        if fn is not None:
+            fn()
+        return "break"
+
+    def _shortcuts_changed(self):
+        self.cfg["shortcuts"] = {a: list(k) for a, k in self.shortcuts.items()}
+        self._save_cfg()
+        self._keys()
+        self._menu()  # menu accelerators
+
+    def shortcuts_dialog(self):
+        if getattr(self, "_sc_win", None) is not None and self._sc_win.winfo_exists():
+            self._sc_win.lift()
+            return
+        win = self._sc_win = tk.Toplevel(self.root, bg=C["panel"])
+        win.title("Keyboard shortcuts")
+        win.transient(self.root)
+        win.resizable(False, False)
+        tk.Label(win, text="Click a key, then press the new one (with Ctrl, Alt or Shift if you like).\n"
+                           "Esc cancels, right-click clears. Saved for next time.",
+                 bg=C["panel"], fg=C["dim"], font=(FONT, 8), justify="left").grid(
+            row=0, column=0, columnspan=3, sticky="w", padx=10, pady=(10, 6))
+        btns = {}
+        capturing = [None]
+        note = tk.Label(win, text="", bg=C["panel"], fg=C["amber"], font=(FONT, 8))
+
+        def paint():
+            for (a, c), b in btns.items():
+                keys = self.shortcuts.get(a, [])
+                b.configure(text=key_label(keys[c]) if c < len(keys) else "—")
+
+        def start(a, c):
+            paint()
+            capturing[0] = (a, c)
+            btns[(a, c)].configure(text="press a key…")
+            note.configure(text="")
+            win.focus_force()
+
+        def clear(a, c):
+            keys = self.shortcuts.get(a, [])
+            if c < len(keys):
+                keys.pop(c)
+                self._shortcuts_changed()
+            capturing[0] = None
+            paint()
+
+        def on_key(ev):
+            if capturing[0] is None:
+                return None
+            k = key_from_event(ev)
+            if k is None:
+                return "break"  # a modifier alone: wait for the key itself
+            a, c = capturing[0]
+            capturing[0] = None
+            if k == "Escape":
+                paint()
                 return "break"
-            return h
+            labels = {x: lab for x, lab, _d in SHORTCUTS}
+            for other, ks in self.shortcuts.items():
+                if k in ks and other != a:
+                    ks.remove(k)
+                    note.configure(text=f"{key_label(k)} was on “{labels[other]}”: moved here.")
+            keys = list(self.shortcuts.get(a, []))
+            if c < len(keys):
+                keys[c] = k  # replaces the key in that column
+            else:
+                keys.append(k)
+            self.shortcuts[a] = list(dict.fromkeys(keys))[:2]
+            self._shortcuts_changed()
+            paint()
+            return "break"
 
-        r.bind("<space>", guard(self.toggle_play))
-        r.bind("<r>", guard(self.record))
-        r.bind("<R>", guard(self.record))
-        r.bind("<KP_Multiply>", guard(self.record))
-        r.bind("<Home>", guard(self.rtz))
-        r.bind("<Left>", guard(lambda: self.wind(-1)))
-        r.bind("<Right>", guard(lambda: self.wind(1)))
-        r.bind("<l>", guard(self.toggle_loop))
-        r.bind("<c>", guard(self.toggle_metro))
-        r.bind("<t>", guard(self.tap_tempo))
-        r.bind("<T>", guard(self.tap_tempo))
-        r.bind("<Control-z>", lambda ev: self.undo())
-        r.bind("<Control-s>", lambda ev: self.save_session())
-        r.bind("<Control-o>", lambda ev: self.open_session())
-        r.bind("<Control-n>", lambda ev: self.new_session())
-        r.bind("<Control-e>", lambda ev: self.export_mix())
-        r.bind_all("<Button-1>", self._unfocus, add="+")
+        for r_, (a, label, _d) in enumerate(SHORTCUTS, 1):
+            tk.Label(win, text=label, bg=C["panel"], fg=C["text"], font=(FONT, 9), anchor="w").grid(
+                row=r_, column=0, sticky="w", padx=(10, 12), pady=1)
+            for c in range(2):
+                b = Btn(win, "", lambda a=a, c=c: start(a, c), font=(FONT, 8), width=14)
+                b.grid(row=r_, column=c + 1, padx=2, pady=1)
+                b.bind("<Button-3>", lambda e, a=a, c=c: clear(a, c))
+                btns[(a, c)] = b
+        n = len(SHORTCUTS) + 1
+        note.grid(row=n, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
+        bf = tk.Frame(win, bg=C["panel"])
+        bf.grid(row=n + 1, column=0, columnspan=3, pady=10)
+
+        def reset():
+            self._shortcuts = {a: list(keys) for a, _l, keys in SHORTCUTS}
+            self._shortcuts_changed()
+            note.configure(text="Default shortcuts restored.")
+            paint()
+
+        Btn(bf, "Reset to defaults", reset).pack(side="left", padx=4)
+        Btn(bf, "Close", win.destroy).pack(side="left", padx=4)
+        win.bind("<KeyPress>", on_key)
+        paint()
+        win.focus_force()
+
+    # ---------------------------------------------------- performance meter
+    def toggle_perf_meter(self):
+        on = self.perf_var.get()
+        self.cfg["perf_meter"] = on
+        self._save_cfg()
+        if on and not self.perf.winfo_manager():
+            self.perf.pack(side="right", before=self.status)
+        elif not on and self.perf.winfo_manager():
+            self.perf.pack_forget()
+
+    def _draw_perf(self):
+        if not self.perf.winfo_manager():
+            return
+        e = self.engine
+        live = e.stream is not None
+        load = e.load if live else 0.0
+        pk, e.load_peak = e.load_peak, 0.0
+        hold, t = self._perf_hold
+        now = time.monotonic()
+        if pk >= hold or now - t > 1.5:  # the peak mark stays up for a moment
+            hold, t = pk, now
+            self._perf_hold = (hold, t)
+        w, h = self.perf_w, self.perf_h
+        col = C["green"] if load < 0.6 else (C["yellow"] if load < 0.85 else C["red"])
+        x = int(min(1.0, load) * w)
+        hx = int(min(1.0, hold) * w)
+        key = (x, hx, col)
+        if key != getattr(self, "_perf_key", None):
+            self._perf_key = key
+            self.perf_cv.coords(self.perf_bar, 0, 0, x, h + 2)
+            self.perf_cv.itemconfigure(self.perf_bar, fill=col)
+            self.perf_cv.coords(self.perf_pk, hx, 0, hx, h + 2)
+            self.perf_cv.itemconfigure(self.perf_pk, fill=C["red"] if hold >= 0.85 else C["text"])
+        self._put(self.perf_lbl, text=f"{load * 100:.0f}%" if live else "—")
 
     def _unfocus(self, ev):
         """Clicking outside a text field gives the keyboard back to the transport shortcuts."""
@@ -1525,55 +1770,13 @@ class App:
     # --------------------------------------------------------- actions
     def _set_param(self, key, v):
         setattr(self.engine, key, v)
-        if key in ("sat", "age", "damage"):
-            self.engine.apply_tape_params()  # CHOW instances follow the knobs
         self.engine.dirty = True
 
     def _engine_changed(self, _e=None):
         e = self.engine
         e.tape_engine = self.eng_map[self.eng_var.get()]
-        e.apply_tape_params()
         e.dirty = True
         self.root.focus_set()
-
-    def _chow_service(self):
-        """Loads CHOW Tape Model instances in the background (on the main thread, as VST3
-        hosting requires) for the mix or for every track, one at a time."""
-        e = self.engine
-        job = self._chow_job
-        if job is not None:
-            target, fut = job
-            if not fut.done():
-                if self.mt.editor_ev is not None:
-                    self.flash_status("CHOW Tape Model will finish loading when the plug-in window is closed.")
-                return
-            self._chow_job = None
-            try:
-                p = fut.result()
-            except Exception as ex:
-                e.tape_engine = "builtin"
-                self.eng_var.set("Built-in (mix)")
-                messagebox.showwarning(APP, f"Could not load CHOW Tape Model, using the built-in tape:\n{ex}")
-                return
-            if target == "mix":
-                e.chow_mix = p
-            else:
-                e.chow_track[target] = p
-            e.apply_tape_params()
-        if not e.chow_path:
-            return
-        target = None
-        if e.tape_engine == "chow_mix" and e.chow_mix is None:
-            target = "mix"
-        elif e.tape_engine == "chow_tracks":
-            missing = [i for i in range(NUM_TRACKS) if e.chow_track[i] is None]
-            used = [i for i in missing if e.tracks[i].tape.length > 0 or e.tracks[i].armed]
-            target = (used or missing or [None])[0]  # tracks with audio first
-            if target is not None:
-                self.flash_status(f"Loading CHOW Tape Model for track {target + 1}/{NUM_TRACKS}…")
-        if target is not None:
-            path = e.chow_path
-            self._chow_job = (target, self.mt.submit(lambda: tape.load_chow(path)))
 
     def _monitor_changed(self, _e=None):
         self.engine.monitor = self.mon_map[self.mon_var.get()]
@@ -2367,9 +2570,82 @@ class App:
         if warns:
             messagebox.showwarning(APP, "Some items could not be loaded:\n" + "\n".join(warns))
 
+    # ---------------------------------------------------- session presets
+    def _fill_presets(self, pm):
+        pm.delete(0, "end")
+        pm.add_command(label="Save current settings as preset…", command=self.save_preset)
+        pm.add_separator()
+        try:
+            names = sorted((fn for fn in os.listdir(PRESET_DIR) if fn.lower().endswith(PRESET_EXT)), key=str.lower)
+        except OSError:
+            names = []
+        for fn in names:
+            pm.add_command(label=fn[:-len(PRESET_EXT)], command=lambda p=os.path.join(PRESET_DIR, fn): self.load_preset(p))
+        if not names:
+            pm.add_command(label="(no presets yet)", state="disabled")
+        pm.add_separator()
+        pm.add_command(label="Load settings from a file…", command=lambda: self.load_preset(None))
+        pm.add_command(label="Open the presets folder", command=self._open_preset_dir)
+
+    def _open_preset_dir(self):
+        os.makedirs(PRESET_DIR, exist_ok=True)
+        try:
+            os.startfile(PRESET_DIR)
+        except Exception as ex:
+            messagebox.showinfo(APP, f"Presets are in:\n{PRESET_DIR}\n\n{ex}")
+
+    def save_preset(self):
+        name = simpledialog.askstring(APP, "Preset name\n(track names, inputs, mixer, inserts, tape and metronome "
+                                           "settings; no audio):", parent=self.root)
+        name = "".join(ch for ch in (name or "") if ch not in '\\/:*?"<>|').strip()
+        if not name:
+            return
+        os.makedirs(PRESET_DIR, exist_ok=True)
+        p = os.path.join(PRESET_DIR, name + PRESET_EXT)
+        if os.path.exists(p) and not messagebox.askyesno(APP, f"A preset called “{name}” exists. Replace it?"):
+            return
+        try:
+            self.engine.save_preset(p)
+        except Exception as ex:
+            messagebox.showerror(APP, f"Could not save the preset:\n{ex}")
+            return
+        self.flash_status(f"Preset “{name}” saved (File → Session presets).")
+
+    def load_preset(self, p=None):
+        if p is None:
+            p = filedialog.askopenfilename(title="Load settings from a preset or a session",
+                                           initialdir=PRESET_DIR if os.path.isdir(PRESET_DIR) else None,
+                                           filetypes=[("16Nøni preset or session", f"*{PRESET_EXT} *{SESSION_EXT}"),
+                                                      ("All", "*.*")])
+            if not p:
+                return
+        name = os.path.splitext(os.path.basename(p))[0]
+        if not messagebox.askyesno(APP, f"Apply “{name}”?\n\nTrack names, inputs, mixer, inserts, tape and "
+                                        "metronome settings are replaced. The recorded audio stays."):
+            return
+        self._close_all_editors()
+        self.root.configure(cursor="watch")
+        self.root.update_idletasks()
+        try:
+            loader = lambda path, state: self.mt.call(lambda: fx.load_vst3(path, state))
+            iloader = lambda path, state: self.mt.call(lambda: fx.load_instrument(path, state))
+            warns = self.engine.load_preset(p, loader, iloader)
+        except Exception as ex:
+            messagebox.showerror(APP, f"Could not load the preset:\n{ex}")
+            return
+        finally:
+            self.root.configure(cursor="")
+        self.refresh_controls()
+        self.engine.dirty = True
+        if not self.engine.pre_enabled and any(s for tr in self.engine.tracks for s in tr.pre):
+            self.set_pre(True)
+        self.flash_status(f"Preset “{name}” applied.")
+        if warns:
+            messagebox.showwarning(APP, "Some items could not be loaded:\n" + "\n".join(warns))
+
     @staticmethod
     def _session_target(p):
-        """Studio One layout: <where>/<Name>/<Name>.16n, with the audio in <Name>/Tracks."""
+        """One folder per session: <where>/<Name>/<Name>.16n, with the audio in <Name>/Tracks."""
         p = os.path.abspath(p)
         name = os.path.splitext(os.path.basename(p))[0]
         parent = os.path.dirname(p)
@@ -2409,7 +2685,6 @@ class App:
             s.refresh()
         for k, kn in self.knobs.items():
             kn.set(getattr(e, k))
-        e.apply_tape_params()
         self.m_fader.set(e.master_db)
         self.bpm_var.set(f"{e.bpm:g}")
         self.metro_var.set(e.metro_sound)
@@ -2633,22 +2908,20 @@ class App:
         Btn(bf, "Close", win.destroy).pack(side="left", padx=4)
 
     def help(self):
+        keys = "".join(f"  {' / '.join(key_label(k) for k in self.shortcuts[a])}  {lab}\n"
+                       for a, lab, _d in SHORTCUTS if self.shortcuts.get(a))
         messagebox.showinfo(APP, (
-            "TRANSPORT\n"
-            "  Space  play / stop\n"
-            "  R  record (while playing: punch in / punch out)\n"
-            "  ← / →  rewind / fast forward (press again to stop)\n"
-            "  Home  return to zero\n"
-            "  L  loop A–B      C  click\n"
-            "  Ctrl+Z  undo the last take\n\n"
+            "SHORTCUTS (Options → Keyboard shortcuts to change them)\n" + keys + "\n"
+            "  Record while playing: punch in / punch out. Rewind / fast forward: press again to stop.\n\n"
             "RECORDING\n"
             "  1. Pick the channel's input (In 1, In 2, In 1+2…)\n"
             "  2. Press the channel's ● REC to arm it\n"
             "  3. Press ● in the transport: it records over the tape (destructive)\n\n"
             "INSERTS\n"
             "  Four slots per track and on the master. Click an empty slot to add an\n"
-            "  effect, click a full one to edit it, drag a slot to reorder (or onto\n"
-            "  another channel to swap), right-click for bypass/remove.\n"
+            "  effect, click a full one to edit it. Drag a slot to move it (onto an\n"
+            "  empty slot of another track: a copy). Right-click for bypass, copy,\n"
+            "  paste, remove.\n"
             "  Plug-in latency is compensated automatically.\n\n"
             "MONITOR\n"
             "  Auto: input while stopped or recording, tape while playing\n"
@@ -2710,11 +2983,11 @@ class App:
             self._dropout_note()
             self._keep_plugin_on_top()
             self._frame = getattr(self, "_frame", 0) + 1
-            if self._frame % 8 == 0:
-                self._chow_service()
+            if self._frame % 3 == 0:
+                self._draw_perf()
             inv = {v: k for k, v in self.eng_map.items()}
             if self.eng_var.get() != inv.get(e.tape_engine):
-                self.eng_var.set(inv.get(e.tape_engine, "Built-in (mix)"))
+                self.eng_var.set(inv.get(e.tape_engine, "Mix"))
             if time.monotonic() > self._last_status:
                 txt = e.stream_info
                 if e.last_error:

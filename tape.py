@@ -3,11 +3,8 @@
 - WowFlutter: one transport modulation shared by every track (like a real tape path).
 - BuiltinTape: saturation with pre/de-emphasis, hiss, age (gap/spacing loss + head bump)
   and damage (oxide level wander, soft dropouts) on the mix bus.
-- CHOW Tape Model support: when the VST3 is installed it can replace the built-in
-  saturation/age/damage, either once on the mix or once per track.
 """
 import math
-import os
 
 import numpy as np
 
@@ -17,7 +14,6 @@ except Exception:  # pragma: no cover
     pb = None
 
 F32 = np.float32
-CHOW_NAME = "CHOWTapeModel"
 
 
 # ------------------------------------------------------------------ wow & flutter
@@ -191,67 +187,3 @@ class TrackVariation:
         self.bias = 0.06 * (dev() - 1.0)   # asymmetry: the same 2–10% of the base bias
         self.rates = dev(6)                # speeds of the wow/flutter components
         self.seed = seed * 100 + idx
-
-
-# ------------------------------------------------------------------ CHOW Tape Model
-def find_chow(dirs):
-    """Path of the CHOW Tape Model VST3 binary, or None."""
-    for d in dirs:
-        p = os.path.join(d, CHOW_NAME + ".vst3")
-        if os.path.isdir(p):
-            inner = os.path.join(p, "Contents", "x86_64-win", CHOW_NAME + ".vst3")
-            if os.path.isfile(inner):
-                return inner
-            return p
-        if os.path.isfile(p):
-            return p
-    return None
-
-
-def load_chow(path):
-    """Must run on the process main thread (VST3 hosting)."""
-    return pb.load_plugin(path)
-
-
-def chow_settings(sat, age, damage):
-    """16Nøni's knobs mapped onto CHOW's controls. Wow/flutter stay off in CHOW: they are
-    applied once to the whole tape path so all tracks move together."""
-    return dict(
-        tape_mode="RK2", oversampling_factor=1.0, oversampling_factor_render=1.0,
-        oversampling_render_like_real_time=True, wow_flutter_on_off=False,
-        compression_on_off=False, input_filters_on_off=False, tone_on_off=False, dry_wet=100.0,
-        tape_on_off=True,
-        # CHOW's own "drive" also changes the level a lot (-54 dB at 0), so it stays at its
-        # unity point and the knob drives the tape with input gain instead, with an output
-        # trim measured so that a -18 dBFS signal keeps its level (louder parts compress).
-        tape_drive=0.6,
-        tape_saturation=round(0.3 + 0.6 * sat, 2),
-        input_gain=round(18.0 * sat, 1),
-        output_gain=round(-float(np.interp(sat, [0, 0.25, 0.5, 0.75, 1.0], [-2.7, 3.2, 4.8, 6.6, 9.0])), 1),
-        tape_bias=0.5,
-        loss_on_off=age > 0.005,
-        tape_speed=round(15.0 * (0.25 ** age), 2),            # 15 ips -> 3.75 ips
-        tape_spacing=round(0.1 + 3.9 * age ** 1.5, 2),
-        playhead_gap=round(1.0 + 9.0 * age ** 1.5, 2),
-        degrade_on_off=damage > 0.005,
-        degrade_depth=round(0.5 * damage, 2),
-        degrade_amount=round(0.6 * damage, 2),
-        degrade_variance=0.4,
-        degrade_envelope=0.3,
-        chew_on_off=damage > 0.05,
-        chew_depth=round(0.45 * damage, 2),
-        chew_freq=0.3,
-        chew_variance=0.6,
-    )
-
-
-def apply_chow(plugin, settings, cache):
-    """Sets only what changed (cache: dict kept per plug-in instance)."""
-    for k, v in settings.items():
-        if cache.get(k) == v:
-            continue
-        try:
-            setattr(plugin, k, v)
-            cache[k] = v
-        except Exception:
-            cache[k] = v  # a value the plug-in rejects: don't retry every time
