@@ -87,21 +87,74 @@ def save_preset(engine, path):
     _write_json(path, doc)
 
 
-def _read_json(path):
+def read_doc(path):
     with open(path, encoding="utf-8") as f:
-        return json.load(f)
+        doc = json.load(f)
+    if not isinstance(doc, dict):
+        raise ValueError("Not a 16Nøni session file")
+    return doc
+
+
+def plugin_paths(doc):
+    """Every plug-in file (VST3 effect or instrument) a session or preset document names."""
+    out = []
+
+    def add(d):
+        if isinstance(d, dict) and d.get("kind") != "builtin" and isinstance(d.get("path"), str):
+            out.append(d["path"])
+    tracks = doc.get("tracks")
+    for td in tracks if isinstance(tracks, list) else []:
+        if not isinstance(td, dict):
+            continue
+        add(td.get("instrument"))
+        for key in ("fx", "pre"):
+            for d in td.get(key) or []:
+                add(d)
+    for d in doc.get("master_fx") or []:
+        add(d)
+    return out
 
 
 def load_session(engine, path, vst_loader=None, inst_loader=None):
     """Replaces the session (settings and audio). Returns a list of warnings."""
-    return apply_doc(engine, _read_json(path), os.path.dirname(path), vst_loader, inst_loader,
+    return apply_doc(engine, read_doc(path), os.path.dirname(path), vst_loader, inst_loader,
                      keep_audio=False)
 
 
 def load_preset(engine, path, vst_loader=None, inst_loader=None):
     """Applies a preset (or the settings of a session file): the recorded audio and the
     locators stay as they are. Returns a list of warnings."""
-    return apply_doc(engine, _read_json(path), None, vst_loader, inst_loader, keep_audio=True)
+    return apply_doc(engine, read_doc(path), None, vst_loader, inst_loader, keep_audio=True)
+
+
+def audio_path(root, rel):
+    """The full path of a track file named in a session, which must lie inside the session
+    folder: a file from someone else can't make 16Nøni read elsewhere, or reach out to a
+    network share (Windows would offer it your sign-in)."""
+    if not isinstance(rel, str) or not rel or "\0" in rel or ":" in rel or rel.replace("/", "\\").startswith("\\"):
+        raise ValueError("the audio file is not inside the session folder")
+    base = os.path.realpath(root)
+    full = os.path.realpath(os.path.join(base, rel))
+    if os.path.commonpath([os.path.normcase(base), os.path.normcase(full)]) != os.path.normcase(base):
+        raise ValueError("the audio file is not inside the session folder")
+    return full
+
+
+def _num(v, lo, hi, default):
+    """A number from a file, kept in its range (NaN, infinity and text give the default)."""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return default
+    if x != x or x in (float("inf"), float("-inf")):
+        return default
+    return min(hi, max(lo, x))
+
+
+# knob ranges of the values a session file holds
+TAPE_RANGES = dict(sat=(0, 1), wow=(0, 1), flutter=(0, 1), hiss=(0, 1), age=(0, 1), damage=(0, 1),
+                   speed=(0.5, 1.5), master_db=(-60, 6))
+MAX_INPUT = 63
 
 
 def wav_to_tape(x, fsr, sr):
@@ -112,7 +165,7 @@ def wav_to_tape(x, fsr, sr):
 
 
 def _load_slots(slots, docs, loader, warnings, what):
-    for j, d in enumerate((docs or [])[:len(slots)]):
+    for j, d in enumerate((docs if isinstance(docs, list) else [])[:len(slots)]):
         try:
             slots[j] = fxmod.slot_from_dict(d, loader)
         except Exception as e:
@@ -126,13 +179,18 @@ def apply_doc(engine, doc, root, vst_loader=None, inst_loader=None, keep_audio=F
     inst_loader = inst_loader or fxmod.load_instrument
     tracks = engine.new_tracks()
     warnings = []
-    for tr, td in zip(tracks, doc.get("tracks", [])):
-        tr.name = td.get("name", tr.name)
-        tr.fader_db = float(td.get("fader_db", 0.0))
-        tr.pan = float(td.get("pan", 0.0))
+    docs = doc.get("tracks")
+    for tr, td in zip(tracks, docs if isinstance(docs, list) else []):
+        if not isinstance(td, dict):
+            continue
+        name = td.get("name")
+        tr.name = name[:64] if isinstance(name, str) and name.strip() else tr.name
+        tr.fader_db = _num(td.get("fader_db"), -60, 6, 0.0)
+        tr.pan = _num(td.get("pan"), -1, 1, 0.0)
         tr.mute = bool(td.get("mute", False))
         tr.solo = bool(td.get("solo", False))
-        tr.source = td.get("source", "audio")
+        src = td.get("source", "audio")
+        tr.source = src if src in ("audio", "midi", "desktop") else "audio"
         inst = td.get("instrument")
         if inst:
             try:
@@ -140,15 +198,14 @@ def apply_doc(engine, doc, root, vst_loader=None, inst_loader=None, keep_audio=F
                 tr.inst[0].bypass = bool(inst.get("bypass", False))
             except Exception as e:
                 warnings.append(f"{tr.name}, instrument: {e}")
-        if "inputs" in td:
-            tr.inputs = tuple(int(c) for c in td["inputs"]) or (0,)
-        else:  # version 1 sessions
-            tr.inputs = (int(td.get("input_ch", tr.idx)),)
+        raw = td["inputs"] if "inputs" in td else [td.get("input_ch", tr.idx)]  # version 1: one number
+        ins = tuple(int(_num(c, 0, MAX_INPUT, 0)) for c in (raw if isinstance(raw, list) else [])[:2])
+        tr.inputs = ins or (0,)
         _load_slots(tr.fx, td.get("fx"), vst_loader, warnings, f"{tr.name}, insert")
         _load_slots(tr.pre, td.get("pre"), vst_loader, warnings, f"{tr.name}, pre-record insert")
         if td.get("file") and not keep_audio:
             try:
-                x, fsr = wavio.read_wav(os.path.join(root, td["file"]))
+                x, fsr = wavio.read_wav(audio_path(root, td["file"]))
                 tr.tape.write(0, wav_to_tape(x, fsr, engine.sr))
             except Exception as e:
                 warnings.append(f"{tr.name}: {e}")
@@ -156,16 +213,21 @@ def apply_doc(engine, doc, root, vst_loader=None, inst_loader=None, keep_audio=F
     _load_slots(master_fx, doc.get("master_fx"), vst_loader, warnings, "Master, insert")
 
     eng = doc.get("tape_engine", engine.tape_engine)
+    tape = doc.get("tape")
+    sound, monitor = doc.get("metro_sound"), doc.get("monitor")
     values = dict(
-        tape={k: float(v) for k, v in doc.get("tape", {}).items() if k in engine.TAPE_DEFAULTS},
+        tape={k: _num(v, *TAPE_RANGES[k], engine.TAPE_DEFAULTS[k])
+              for k, v in (tape.items() if isinstance(tape, dict) else []) if k in TAPE_RANGES},
         eco=bool(doc.get("eco", False)),
         # sessions from versions with the CHOW engines keep their mix / per-track choice
         tape_engine="builtin_tracks" if eng in ("builtin_tracks", "chow_tracks") else "builtin",
-        bpm=float(doc.get("bpm", 120)), metro=bool(doc.get("metro", False)),
-        mono=bool(doc.get("mono", False)), metro_db=float(doc.get("metro_db", engine.metro_db)),
-        metro_sound=doc.get("metro_sound", engine.metro_sound), monitor=doc.get("monitor", "auto"))
+        bpm=_num(doc.get("bpm"), 30, 300, 120.0), metro=bool(doc.get("metro", False)),
+        mono=bool(doc.get("mono", False)), metro_db=_num(doc.get("metro_db"), -40, 6, engine.metro_db),
+        metro_sound=sound if isinstance(sound, str) else engine.metro_sound,
+        monitor=monitor if monitor in ("auto", "input", "tape", "direct") else "auto")
+    end = 60 * 60
     locators = None if keep_audio else dict(loop=bool(doc.get("loop", False)),
-                                            loc_a=float(doc.get("loc_a", 0)),
-                                            loc_b=float(doc.get("loc_b", 0)))
+                                            loc_a=_num(doc.get("loc_a"), 0, end, 0.0),
+                                            loc_b=_num(doc.get("loc_b"), 0, end, 0.0))
     engine.install(tracks, master_fx, values, keep_audio=keep_audio, locators=locators)
     return warnings

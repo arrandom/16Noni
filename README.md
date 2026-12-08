@@ -15,6 +15,8 @@ The installer is not signed with a paid certificate, so Windows SmartScreen may 
 *"Windows protected your PC"*: click **More info → Run anyway**. Your settings are kept in
 `%USERPROFILE%\.16noni.json`; uninstalling leaves them (and your sessions) where they are.
 
+Sessions and presets from other people are safe to open: plug-ins outside the VST3 folders load only after you agree, and audio is read only from the session's own folder. See [SECURITY.md](SECURITY.md); each release lists the checksums of its files in `SHA256SUMS.txt`.
+
 ## Running from source
 - **From source:** double-click `avvia.bat` (needs Python 3.10+).
 - **Build the app:** `crea_exe.bat` (makes `dist\16Noni\16Noni.exe`).
@@ -217,6 +219,7 @@ Right-click a channel number to import a WAV, export the track or erase it.
 | `tapestore.py` | The tape: each track's audio, stored in chunks only where recorded |
 | `tape.py` | Tape character: wow and flutter, saturation, hiss, age, damage |
 | `session.py` | Session files (`.16n`) and presets (`.16np`) |
+| `plugintrust.py` | Which plug-in files a session may load without asking |
 | `latency.py` | Round-trip measurement through a loopback cable |
 | `fx.py`, `plugindb.py`, `vst3info.py` | Built-in effects, VST3 loading and the plug-in list |
 | `wavio.py`, `metronome.py`, `desktop.py`, `midi.py` | WAV files, click sounds, desktop audio, MIDI input |
