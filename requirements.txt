@@ -1,4 +1,4 @@
 numpy>=1.26
 sounddevice>=0.5
-pedalboard>=0.9
+pedalboard>=0.9.26
 soundcard>=0.4.3
