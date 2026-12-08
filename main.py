@@ -23,6 +23,8 @@ import fx
 import metronome
 import midi
 import plugindb
+import plugintrust
+import session
 import wavio
 import winutil
 import theme
@@ -365,6 +367,7 @@ class App:
         self._apply_metro_defaults()
         set_accent_colors(self.cfg.get("accent", C["amber"]))
         self.plugdb = plugindb.PluginDB(os.path.splitext(CONFIG_PATH)[0] + "_plugins.json", fx.default_vst3_dirs())
+        self.trust = plugintrust.PluginTrust(fx.default_vst3_dirs(), self.cfg.get("trusted_plugins") or [])
         self.scan_state = None
         self._scan_thread = None
         self.fx_windows = {}
@@ -1484,6 +1487,10 @@ class App:
         if self._loading is not None:
             self.flash_status("Another plug-in is still loading…")
             return
+        if not self.trust.trusted(path):  # picked by the user: trusted from now on
+            self.trust.approve([path])
+            self.cfg["trusted_plugins"] = self.trust.to_config()
+            self.save_cfg()
         name = os.path.splitext(os.path.basename(path))[0]
         self.flash_status(f"Loading {name}…")
         self._last_status = time.monotonic() + 60
@@ -1642,8 +1649,7 @@ class App:
         self.root.configure(cursor="watch")
         self.root.update_idletasks()
         try:
-            loader = lambda path, state: self.mt.call(lambda: fx.load_vst3(path, state))
-            iloader = lambda path, state: self.mt.call(lambda: fx.load_instrument(path, state))
+            loader, iloader = self._plugin_loaders(p)
             warns = self.engine.load_session(p, loader, iloader)
         except Exception as ex:
             messagebox.showerror(APP, f"Could not open the session:\n{ex}")
@@ -1699,6 +1705,28 @@ class App:
             return
         self.flash_status(f"Preset “{name}” saved (File → Session presets).")
 
+    def _plugin_loaders(self, path):
+        """Plug-in loaders for a session or preset file. A plug-in is a program: one outside
+        the VST3 folders (a file from someone else could name any DLL) loads only after a yes."""
+        try:
+            unknown = self.trust.untrusted(session.plugin_paths(session.read_doc(path)))
+        except Exception:
+            unknown = []  # an unreadable file fails properly when it is loaded
+        if unknown:
+            shown = "\n".join("  " + p for p in unknown[:8]) + ("\n  …" if len(unknown) > 8 else "")
+            if messagebox.askyesno(APP, "This file loads plug-ins from outside the VST3 folders:\n\n" + shown +
+                                   "\n\nA plug-in is a program that runs on your computer: load these only "
+                                   "if you trust where the file comes from.\n\nLoad them?",
+                                   icon="warning", default="no"):
+                self.trust.approve(unknown)
+                self.cfg["trusted_plugins"] = self.trust.to_config()
+                self.save_cfg()
+
+        def on_main(fn):
+            return lambda p, s=None: self.mt.call(lambda: fn(p, s))
+        return (plugintrust.guarded(on_main(fx.load_vst3), self.trust),
+                plugintrust.guarded(on_main(fx.load_instrument), self.trust))
+
     def load_preset(self, p=None):
         if p is None:
             p = filedialog.askopenfilename(title="Load settings from a preset or a session",
@@ -1715,8 +1743,7 @@ class App:
         self.root.configure(cursor="watch")
         self.root.update_idletasks()
         try:
-            loader = lambda path, state: self.mt.call(lambda: fx.load_vst3(path, state))
-            iloader = lambda path, state: self.mt.call(lambda: fx.load_instrument(path, state))
+            loader, iloader = self._plugin_loaders(p)
             warns = self.engine.load_preset(p, loader, iloader)
         except Exception as ex:
             messagebox.showerror(APP, f"Could not load the preset:\n{ex}")

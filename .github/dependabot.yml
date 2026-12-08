@@ -1,0 +1,11 @@
+# Keeps the pinned GitHub actions and the Python libraries up to date with pull requests.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: monthly
