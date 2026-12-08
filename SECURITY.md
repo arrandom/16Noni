@@ -27,7 +27,7 @@ Releases are built by GitHub Actions from the tagged source (see
 lists the SHA-256 checksum of its files in `SHA256SUMS.txt`; to check a download:
 
 ```
-certutil -hashfile 16Noni-0.1.0-setup.exe SHA256
+certutil -hashfile 16Noni-0.1.1-setup.exe SHA256
 ```
 
 The installer is not signed with a paid certificate, so Windows SmartScreen warns about it.
