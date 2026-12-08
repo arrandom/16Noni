@@ -1,5 +1,4 @@
 """16Nøni audio engine: 16-track tape, transport, mixer, inserts and tape character."""
-import json
 import collections
 import math
 import os
@@ -10,8 +9,11 @@ import numpy as np
 
 import fx as fxmod
 import metronome
+import session
 import tape as tapemod
 import wavio
+from latency import LoopbackMeasure
+from tapestore import TapeTrack
 
 # sounddevice ships an ASIO-enabled PortAudio build: this switch turns it on.
 os.environ.setdefault("SD_ENABLE_ASIO", "1")
@@ -22,139 +24,12 @@ except Exception:  # pragma: no cover - permette di avviare la UI anche senza au
     sd = None
 
 NUM_TRACKS = 16
-CHUNK = 1 << 19                 # il nastro è diviso in blocchi da ~11 s (a 48 kHz)
 MAX_TAPE_SECONDS = 60 * 60      # un'ora di nastro
-FIR_TAPS = 63
 F32 = np.float32
 
 
 def db_to_gain(db):
     return 0.0 if db <= -60.0 else 10.0 ** (db / 20.0)
-
-
-class _Lane:
-    """One channel of a tape track: audio in chunks allocated only when used."""
-
-    def __init__(self):
-        self.chunks = {}
-        self.length = 0
-
-    def clear(self):
-        self.chunks = {}
-        self.length = 0
-
-    def read(self, start, n):
-        out = np.zeros(n, F32)
-        if n <= 0 or not self.chunks:
-            return out
-        s, e = start, start + n
-        s0, e0 = max(s, 0), min(e, self.length)
-        p = s0
-        while p < e0:
-            ci, off = divmod(p, CHUNK)
-            take = min(CHUNK - off, e0 - p)
-            c = self.chunks.get(ci)
-            if c is not None:
-                out[p - s:p - s + take] = c[off:off + take]
-            p += take
-        return out
-
-    def write(self, start, data):
-        data = np.asarray(data, F32)
-        if start < 0:
-            data = data[-start:]
-            start = 0
-        n = len(data)
-        p, i = start, 0
-        while i < n:
-            ci, off = divmod(p, CHUNK)
-            take = min(CHUNK - off, n - i)
-            c = self.chunks.get(ci)
-            if c is None:
-                c = np.zeros(CHUNK, F32)
-                self.chunks[ci] = c
-            c[off:off + take] = data[i:i + take]
-            p += take
-            i += take
-        if n:
-            self.length = max(self.length, start + n)
-
-    def read_interp(self, idx):
-        """Legge a posizioni frazionarie (per varispeed, wow e flutter)."""
-        i0 = np.floor(idx).astype(np.int64)
-        base = int(i0[0]) if len(i0) else 0
-        base = min(base, int(i0.min()))
-        m = int(i0.max()) - base + 2
-        win = self.read(base, m)
-        j = i0 - base
-        f = (idx - i0).astype(F32)
-        return win[j] * (1.0 - f) + win[j + 1] * f
-
-    def to_array(self):
-        return self.read(0, self.length)
-
-    def copy(self):
-        c = _Lane()
-        c.chunks = {k: v.copy() for k, v in self.chunks.items()}
-        c.length = self.length
-        return c
-
-
-class TapeTrack:
-    """A track on the tape: mono, or stereo once something stereo is recorded or imported on
-    it (the desktop audio, a stereo WAV). Mono data is (n,), stereo data is (2, n)."""
-
-    def __init__(self):
-        self.l = _Lane()
-        self.r = None
-
-    @property
-    def stereo(self):
-        return self.r is not None
-
-    @property
-    def length(self):
-        return max(self.l.length, self.r.length if self.r is not None else 0)
-
-    def clear(self):
-        self.l.clear()
-        self.r = None
-
-    def make_stereo(self):
-        if self.r is None:
-            self.r = self.l.copy()  # what was there stays centred
-
-    def read(self, start, n):
-        if self.r is None:
-            return self.l.read(start, n)
-        return np.stack([self.l.read(start, n), self.r.read(start, n)])
-
-    def write(self, start, data):
-        data = np.asarray(data, F32)
-        if data.ndim == 2:
-            if self.r is None and not np.array_equal(data[0], data[1]):
-                self.make_stereo()
-            if self.r is None:
-                self.l.write(start, data[0])
-            else:
-                self.l.write(start, data[0])
-                self.r.write(start, data[1])
-        else:
-            self.l.write(start, data)
-            if self.r is not None:
-                self.r.write(start, data)
-
-    def read_interp(self, idx):
-        if self.r is None:
-            return self.l.read_interp(idx)
-        return np.stack([self.l.read_interp(idx), self.r.read_interp(idx)])
-
-    def to_array(self):
-        """(n,) or (n, 2), as WAV files want it."""
-        n = self.length
-        if self.r is None:
-            return self.l.read(0, n)
-        return np.stack([self.l.read(0, n), self.r.read(0, n)], 1)
 
 
 PRE_SLOTS = 2
@@ -188,14 +63,10 @@ class Track:
 
 
 class BusState:
-    """Stato del bus master (filtri, modulazioni) – separato per il live e per l'export."""
+    """Tape state of the mix and of each track (modulation, filters, random generators):
+    one for live playback and a fresh one, seeded, for every mixdown."""
 
     def __init__(self, seed=None):
-        self.mod_t = 0.0
-        self.fir_state = [np.zeros(FIR_TAPS - 1, F32), np.zeros(FIR_TAPS - 1, F32)]
-        self.drop_gain = 1.0
-        self.drop_left = 0
-        self.drop_depth = 0.0
         self.rng = np.random.default_rng(seed)
         self.wf = tapemod.WowFlutter(self.rng)       # shared transport wow & flutter
         self.tp = tapemod.BuiltinTape(self.rng)      # built-in saturation/hiss/age/damage
@@ -213,14 +84,6 @@ class BusState:
         if p is None:
             p = self._ttp[tr.idx] = tapemod.BuiltinTape(np.random.default_rng(tr.var.seed + 7))
         return p
-
-
-def lowpass_taps(fc, sr):
-    fc = min(fc, 0.49 * sr)
-    m = np.arange(FIR_TAPS) - (FIR_TAPS - 1) / 2
-    h = np.sinc(2 * fc / sr * m) * np.blackman(FIR_TAPS)
-    h /= h.sum()
-    return h.astype(F32)
 
 
 class Engine:
@@ -255,7 +118,6 @@ class Engine:
         self.lat_extra_ms = 0.0
         self.wind_rate = 24.0
         self.bus = BusState()
-        self._taps = {}
         self.undo = []
         self.xruns = 0
         self.last_error = None
@@ -313,7 +175,7 @@ class Engine:
                                      extra_settings=extra, callback=self._cb_out)
             name = f"(no input) → {out_info['name']}"
         self.nin, self.nout, self.sr = nin, nout, int(sr)
-        self._taps = {}
+        metronome.sounds(self.metro_sound, self.sr)  # ready before the audio callback needs it
         stream.start()
         self.stream = stream
         lat = stream.latency
@@ -406,51 +268,16 @@ class Engine:
     # ----------------------------------------------------- latency measurement
     def start_measure(self, in_ch):
         """Plays three short bursts and records them back through a loopback cable."""
-        sr = self.sr
-        nb = int(0.003 * sr)
-        tt = np.arange(nb) / sr
-        tmpl = (np.hanning(nb) * np.sin(2 * np.pi * 2000 * tt)).astype(F32)
-        starts = [int(sr * s) for s in (0.25, 0.85, 1.45)]
-        sig = np.zeros(int(sr * 2.2), F32)
-        for s in starts:
-            sig[s:s + nb] = 0.5 * tmpl
         self.stop()
-        self._meas = dict(out=sig, cap=np.zeros(len(sig), F32), pos=0, ch=in_ch, tmpl=tmpl,
-                          starts=starts, done=False)
+        self._meas = LoopbackMeasure(self.sr, in_ch, self.nin)
 
     def measure_result(self):
         """None while running; otherwise (samples, quality) or raises if nothing came back."""
         m = self._meas
-        if m is None or not m["done"]:
+        if m is None or not m.done:
             return None
         self._meas = None
-        cap, tmpl, sr = m["cap"], m["tmpl"], self.sr
-        corr = np.abs(np.convolve(cap, tmpl[::-1], "valid"))
-        noise = float(np.median(corr)) + 1e-9
-        lags, peaks = [], []
-        for s in m["starts"]:
-            w = corr[s:s + int(0.5 * sr)]
-            k = int(np.argmax(w))
-            lags.append(k)
-            peaks.append(float(w[k]))
-        if min(peaks) < noise * 20 or max(lags) - min(lags) > 0.002 * sr:
-            raise RuntimeError("No clear signal came back. Check the cable from output 1 to the "
-                               "chosen input and the input gain, then try again.")
-        return int(np.median(lags)), min(peaks) / noise
-
-    def _measure_block(self, inp, n):
-        m = self._meas
-        p = m["pos"]
-        k = max(0, min(n, len(m["out"]) - p))
-        out = np.zeros((n, 2), F32)
-        out[:k, 0] = m["out"][p:p + k]
-        out[:k, 1] = m["out"][p:p + k]
-        if inp is not None and k:
-            m["cap"][p:p + k] = inp[:k, m["ch"] % max(1, self.nin)]
-        m["pos"] = p + n
-        if m["pos"] >= len(m["out"]):
-            m["done"] = True
-        return out
+        return m.result()
 
     def any_armed(self):
         return any(t.armed for t in self.tracks)
@@ -547,8 +374,8 @@ class Engine:
     def process(self, inp, n):
         if self.rendering:  # plug-ins are busy with the offline mixdown
             return np.zeros((n, 2), F32)
-        if self._meas is not None and not self._meas["done"]:
-            return self._measure_block(inp, n)
+        if self._meas is not None and not self._meas.done:
+            return self._meas.block(inp, n)
         with self.lock:
             st = self.state
             if st in ("rew", "ff", "brake"):
@@ -697,13 +524,6 @@ class Engine:
         m = ~accent & (ph < len(nor))
         out[m] = nor[ph[m]]
         return out * F32(db_to_gain(self.metro_db))
-
-    def _fir(self, x, bus, ch, h):
-        buf = np.concatenate([bus.fir_state[ch], x])
-        bus.fir_state[ch] = buf[-(FIR_TAPS - 1):]
-        if h is None:
-            return x
-        return np.convolve(buf, h, "valid").astype(F32)
 
     def _play_track(self, tr, bus, n, base, idx, per_track):
         """Reads one track off the tape. Per-track tape modes give every track its own
@@ -989,156 +809,52 @@ class Engine:
             self.undo = []
         self.dirty = False
 
+    # session files live in session.py: these keep the engine's own interface
     def save_session(self, path):
-        """Writes <folder>/<name>.16n and the audio of every track in <folder>/Tracks
-        (the folder layout is chosen by the UI: one folder per session)."""
-        folder = os.path.join(os.path.dirname(os.path.abspath(path)), "Tracks")
-        os.makedirs(folder, exist_ok=True)
-        tracks = []
-        written = set()
-        for tr in self.tracks:
-            fname = None
-            safe = "".join(ch for ch in tr.name if ch not in '\\/:*?"<>|').strip() or f"Track {tr.idx + 1}"
-            target = os.path.join(folder, f"{tr.idx + 1:02d} {safe}.wav")
-            if tr.tape.length > 0:
-                fname = "Tracks/" + os.path.basename(target)
-                wavio.write_wav(target, tr.tape.to_array(), self.sr, bits=32)
-                written.add(os.path.basename(target).lower())
-            tracks.append(fname)
-        # files of this session's tracks that are now stale (track renamed or erased)
-        for fn in os.listdir(folder):
-            low = fn.lower()
-            if (low.endswith(".wav") and low not in written and len(low) > 3 and low[:2].isdigit()
-                    and low[2] == " " and 1 <= int(low[:2]) <= NUM_TRACKS):
-                try:
-                    os.remove(os.path.join(folder, fn))
-                except OSError:
-                    pass
-        doc = self.settings_doc()
-        for td, fname in zip(doc["tracks"], tracks):
-            td["file"] = fname
-        doc.update(sr=self.sr, loop=self.loop, loc_a=self.loc_a, loc_b=self.loc_b)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(doc, f, indent=2, ensure_ascii=False)
-        self.dirty = False
-
-    def settings_doc(self):
-        """Everything about the session except its audio: track names, inputs, mixer, inserts,
-        tape character, metronome. A session preset is exactly this."""
-        tracks = [dict(name=tr.name, fader_db=tr.fader_db, pan=tr.pan, mute=tr.mute,
-                       solo=tr.solo, inputs=list(tr.inputs), source=tr.source,
-                       instrument=tr.inst[0].to_dict() if tr.inst[0] else None,
-                       fx=[s.to_dict() if s else None for s in tr.fx],
-                       pre=[s.to_dict() if s else None for s in tr.pre]) for tr in self.tracks]
-        return dict(app="16Noni", version=4, tracks=tracks, eco=self.eco,
-                    master_fx=[s.to_dict() if s else None for s in self.master_fx],
-                    master_db=self.master_db, tape_engine=self.tape_engine,
-                    tape={k: getattr(self, k) for k in self.TAPE_DEFAULTS},
-                    mono=self.mono, bpm=self.bpm, metro=self.metro, metro_db=self.metro_db,
-                    metro_sound=self.metro_sound, monitor=self.monitor)
-
-    def save_preset(self, path):
-        doc = self.settings_doc()
-        doc["preset"] = True
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(doc, f, indent=2, ensure_ascii=False)
-
-    def load_preset(self, path, vst_loader=None, inst_loader=None):
-        """Applies a session preset (or the settings of a session file) to this session:
-        the recorded audio and the locators stay as they are."""
-        with open(path, encoding="utf-8") as f:
-            doc = json.load(f)
-        return self._apply_doc(doc, None, vst_loader, inst_loader, keep_audio=True)
+        session.save_session(self, path)
 
     def load_session(self, path, vst_loader=None, inst_loader=None):
-        with open(path, encoding="utf-8") as f:
-            doc = json.load(f)
-        return self._apply_doc(doc, os.path.dirname(path), vst_loader, inst_loader, keep_audio=False)
+        return session.load_session(self, path, vst_loader, inst_loader)
 
-    def _apply_doc(self, doc, root, vst_loader, inst_loader, keep_audio):
-        new_tracks = [Track(i) for i in range(NUM_TRACKS)]
-        warnings = []
-        for tr, td in zip(new_tracks, doc.get("tracks", [])):
-            tr.name = td.get("name", tr.name)
-            tr.fader_db = float(td.get("fader_db", 0.0))
-            tr.pan = float(td.get("pan", 0.0))
-            tr.mute = bool(td.get("mute", False))
-            tr.solo = bool(td.get("solo", False))
-            tr.source = td.get("source", "audio")
-            if td.get("instrument"):
-                try:
-                    ld = inst_loader or fxmod.load_instrument
-                    tr.inst[0] = ld(td["instrument"]["path"], td["instrument"].get("state"))
-                    tr.inst[0].bypass = bool(td["instrument"].get("bypass", False))
-                except Exception as e:
-                    warnings.append(f"{tr.name}, instrument: {e}")
-            if "inputs" in td:
-                tr.inputs = tuple(int(c) for c in td["inputs"]) or (0,)
-            else:
-                tr.inputs = (int(td.get("input_ch", tr.idx)),)
-            for j, sd_ in enumerate((td.get("fx") or [])[:fxmod.MAX_SLOTS]):
-                try:
-                    tr.fx[j] = fxmod.slot_from_dict(sd_, vst_loader or fxmod.load_vst3)
-                except Exception as e:
-                    warnings.append(f"{tr.name}, insert {j + 1}: {e}")
-            for j, sd_ in enumerate((td.get("pre") or [])[:PRE_SLOTS]):
-                try:
-                    tr.pre[j] = fxmod.slot_from_dict(sd_, vst_loader or fxmod.load_vst3)
-                except Exception as e:
-                    warnings.append(f"{tr.name}, pre-record insert {j + 1}: {e}")
-            if td.get("file") and not keep_audio:
-                fp = os.path.join(root, td["file"])
-                try:
-                    x, fsr = wavio.read_wav(fp)
-                    tr.tape.write(0, self._wav_to_tape(x, fsr))
-                except Exception as e:
-                    warnings.append(f"{tr.name}: {e}")
-        master_fx = [None] * fxmod.MAX_SLOTS
-        for j, sd_ in enumerate((doc.get("master_fx") or [])[:fxmod.MAX_SLOTS]):
-            try:
-                master_fx[j] = fxmod.slot_from_dict(sd_, vst_loader or fxmod.load_vst3)
-            except Exception as e:
-                warnings.append(f"Master, insert {j + 1}: {e}")
+    def save_preset(self, path):
+        session.save_preset(self, path)
+
+    def load_preset(self, path, vst_loader=None, inst_loader=None):
+        return session.load_preset(self, path, vst_loader, inst_loader)
+
+    def settings_doc(self):
+        return session.settings_doc(self)
+
+    @staticmethod
+    def new_tracks():
+        return [Track(i) for i in range(NUM_TRACKS)]
+
+    def install(self, tracks, master_fx, values, keep_audio=False, locators=None):
+        """Swaps in a whole new set of tracks, master inserts and settings at once (a session
+        or a preset being loaded). keep_audio: the tracks keep the tape they had."""
         self.stop()
         with self.lock:
             if keep_audio:
-                for new, old in zip(new_tracks, self.tracks):
+                for new, old in zip(tracks, self.tracks):
                     new.tape, new.var = old.tape, old.var
-            self.tracks = new_tracks
+            self.tracks = tracks
             self.master_fx = master_fx
-            for k, v in doc.get("tape", {}).items():
-                if k in self.TAPE_DEFAULTS:
-                    setattr(self, k, float(v))
-            self.eco = bool(doc.get("eco", False))
-            eng = doc.get("tape_engine", self.tape_engine)
-            # sessions from versions with the CHOW engines keep their mix / per-track choice
-            self.tape_engine = "builtin_tracks" if eng in ("builtin_tracks", "chow_tracks") else "builtin"
-            self.bpm = float(doc.get("bpm", 120))
-            self.metro = bool(doc.get("metro", False))
-            self.mono = bool(doc.get("mono", False))
-            self.metro_db = float(doc.get("metro_db", self.metro_db))
-            self.metro_sound = doc.get("metro_sound", self.metro_sound)
-            self.monitor = doc.get("monitor", "auto")
-            if keep_audio:
-                self.dirty = True
-            else:
-                self.loop = bool(doc.get("loop", False))
-                self.loc_a = float(doc.get("loc_a", 0))
-                self.loc_b = float(doc.get("loc_b", 0))
+            for k, v in values.get("tape", {}).items():
+                setattr(self, k, v)
+            for k in ("eco", "tape_engine", "bpm", "metro", "mono", "metro_db", "metro_sound", "monitor"):
+                if k in values:
+                    setattr(self, k, values[k])
+            if locators is not None:
+                self.loop, self.loc_a, self.loc_b = locators["loop"], locators["loc_a"], locators["loc_b"]
+            if not keep_audio:
                 self.pos = 0.0
                 self.undo = []
-                self.dirty = False
-        return warnings
-
-    def _wav_to_tape(self, x, fsr):
-        """WAV data (n, ch) -> (n,) mono or (2, n) stereo at the session rate."""
-        if x.shape[1] >= 2 and not np.array_equal(x[:, 0], x[:, 1]):
-            return np.stack([wavio.resample(x[:, 0], fsr, self.sr), wavio.resample(x[:, 1], fsr, self.sr)])
-        return wavio.resample(x[:, 0] if x.shape[1] >= 2 else x.mean(axis=1), fsr, self.sr)
+        metronome.sounds(self.metro_sound, self.sr)
+        self.dirty = keep_audio
 
     def import_wav(self, k, path, at_seconds):
         x, fsr = wavio.read_wav(path)
-        data = self._wav_to_tape(x, fsr)
+        data = session.wav_to_tape(x, fsr, self.sr)
         with self.lock:
             self.tracks[k].tape.write(int(at_seconds * self.sr), data)
         self.dirty = True

@@ -11,11 +11,13 @@ def write_wav(path, data, sr, bits=24):
         x = x[:, None]
     ch = x.shape[1]
     x = np.clip(x, -1.0, 1.0)
+    # PCM: the same scale read_wav divides by (2^(bits-1)), so a file reads back at the level
+    # it was written; only +1.0 itself has to stop one step short
     if bits == 16:
-        pcm = np.round(x * 32767.0).astype("<i2").tobytes()
+        pcm = np.clip(np.round(x * 32768.0), -32768, 32767).astype("<i2").tobytes()
         tag = 1
     elif bits == 24:
-        i = np.round(x * 8388607.0).astype("<i4")
+        i = np.clip(np.round(x * 8388608.0), -8388608, 8388607).astype("<i4")
         pcm = i.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
         tag = 1
     elif bits == 32:
@@ -59,6 +61,10 @@ def read_wav(path):
     if fmt is None or data is None:
         raise ValueError("Incomplete WAV file")
     tag, ch, sr, bits = fmt
+    if tag not in (1, 3):
+        raise ValueError(f"WAV format {tag} is not supported (use PCM or float)")
+    if ch < 1 or bits not in (8, 16, 24, 32, 64):
+        raise ValueError(f"{bits}-bit WAV files are not supported")
     bps = bits // 8
     usable = len(data) - len(data) % (bps * ch)
     data = data[:usable]
@@ -83,8 +89,6 @@ def read_wav(path):
             x = np.frombuffer(data, "<f8").astype(np.float32)
         else:
             raise ValueError("Unsupported float format")
-    else:
-        raise ValueError(f"WAV format {tag} is not supported (use PCM or float)")
     return x.reshape(-1, ch), sr
 
 
