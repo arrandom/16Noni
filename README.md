@@ -196,7 +196,8 @@ Right-click a channel number to import a WAV, export the track or erase it.
 ## Code
 | File | What it does |
 |---|---|
-| `main.py` | The window: transport, channel strips, menus and dialogs |
+| `main.py` | The main window: transport, channel strips, menus |
+| `dialogs.py`, `plugin_browser.py` | Dialog windows (shortcuts, audio, latency, effect knobs, export) and the plug-in browser |
 | `widgets.py`, `theme.py` | Flat widgets (button, knob, meter, fader, reels), colours and fonts |
 | `shortcuts.py` | Keyboard shortcuts and the user's key map |
 | `labels.py` | Times, levels and input names as shown on screen |

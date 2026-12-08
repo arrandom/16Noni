@@ -1,5 +1,7 @@
 """Text shown for times, levels and inputs."""
 
+APP = "16Nøni"
+
 DESKTOP_OPTS = [("Desktop", (0, 1))]  # recorded in stereo
 
 
