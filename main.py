@@ -8,7 +8,6 @@ if len(sys.argv) > 3 and sys.argv[1] == "--scan-vst3":  # plug-in scan child pro
         vst3info.scan_worker(sys.argv[2], _json.load(_f))
 
 import json
-import math
 import os
 import sys
 import threading
@@ -27,14 +26,15 @@ import plugindb
 import wavio
 import winutil
 import theme
+import dialogs
 from engine import NUM_TRACKS, PRE_SLOTS, Engine, sd
-from labels import DESKTOP_OPTS, db_text, fmt_time, input_options
+from labels import APP, DESKTOP_OPTS, db_text, fmt_time, input_options
 from mainthread import MainThread
-from shortcuts import SHORTCUTS, Keymap, key_from_event, key_label
+from plugin_browser import PluginBrowser
+from shortcuts import Keymap, key_from_event
 from theme import ACCENTS, C, FONT, MONO, SYM, set_accent_colors
 from widgets import Btn, Fader, Knob, Meter, Reels, make_fader
 
-APP = "16Nøni"
 SESSION_EXT = ".16n"
 CONFIG_PATH = os.environ.get("NONI_CONFIG") or os.path.join(os.path.expanduser("~"), ".16noni.json")
 ASSETS = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "assets")
@@ -353,402 +353,6 @@ class Strip(tk.Frame):
 
 
 # ============================================================== plug-in browser
-class PluginBrowser:
-    """VST3 browser: a full list, or expandable folders by vendor, category, install folder
-    or the user's own folders, with favourites, search, hiding, and editable categories."""
-    MODES = [("Flat", "flat"), ("Vendor", "vendor"), ("Category", "category"), ("Folder", "folder"),
-             ("User", "user")]
-
-    def __init__(self, app, btn):
-        self.app, self.btn, self.db = app, btn, app.plugdb
-        self.inst = getattr(btn, "instrument", False)
-        if not self.db.paths:
-            self.db.paths = plugindb.find_plugins(self.db.roots)
-        self.iid_path = {}
-        self._drag = None
-        self._scan_seen = app.scan_state
-        win = self.win = tk.Toplevel(app.root, bg=C["panel"])
-        win.title(f"{btn.owner} – VST3 instrument (MIDI)" if self.inst
-                  else f"{btn.owner} – insert {btn.i + 1}: plug-in")
-        win.transient(app.root)
-        win.geometry(f"{int(520 * theme.UI)}x{int(640 * theme.UI)}")
-        win.minsize(int(380 * theme.UI), int(360 * theme.UI))
-        win.protocol("WM_DELETE_WINDOW", self.close)
-
-        top = tk.Frame(win, bg=C["panel"])
-        top.pack(fill="x", padx=10, pady=(10, 4))
-        tk.Label(top, text="Search", bg=C["panel"], fg=C["text"]).pack(side="left")
-        self.q = tk.StringVar()
-        ent = tk.Entry(top, textvariable=self.q, bg=C["black"], fg=C["text"], insertbackground=C["text"],
-                       relief="flat")
-        ent.pack(side="left", fill="x", expand=True, padx=6)
-        self.q.trace_add("write", lambda *_: self.refill())
-
-        modes = tk.Frame(win, bg=C["panel"])
-        modes.pack(fill="x", padx=10, pady=(0, 6))
-        tk.Label(modes, text="Sort by", bg=C["panel"], fg=C["dim"], font=(FONT, 8, "bold")).pack(side="left")
-        self.mode_btns = {}
-        for label, key in self.MODES:
-            b = Btn(modes, label, lambda k=key: self.set_mode(k), font=(FONT, 8, "bold"), padx=6, pady=1)
-            b.pack(side="left", padx=2)
-            self.mode_btns[key] = b
-
-        mid = tk.Frame(win, bg=C["panel"])
-        mid.pack(fill="both", expand=True, padx=10)
-        self.tree = ttk.Treeview(mid, columns=("info",), style="N.Treeview", selectmode="browse")
-        self.tree.column("#0", width=int(300 * theme.UI), stretch=True)
-        self.tree.column("info", width=int(160 * theme.UI), stretch=False)
-        self.tree.tag_configure("folder", foreground=C["amber"], font=(FONT, 9, "bold"))
-        self.tree.tag_configure("hidden", foreground=C["dim"])
-        sb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="left", fill="y")
-        self.tree.bind("<Double-Button-1>", self._double)
-        self.tree.bind("<Return>", lambda e: self.load())
-        self.tree.bind("<Button-3>", self._context)
-        self.tree.bind("<ButtonPress-1>", self._press, add="+")
-        self.tree.bind("<B1-Motion>", self._motion, add="+")
-        self.tree.bind("<ButtonRelease-1>", self._release, add="+")
-        self.tree.bind("<<TreeviewOpen>>", lambda e: self.win.after_idle(self._remember_open))
-        self.tree.bind("<<TreeviewClose>>", lambda e: self.win.after_idle(self._remember_open))
-
-        sf = tk.Frame(win, bg=C["panel"])
-        sf.pack(fill="x", padx=10, pady=(6, 0))
-        bf = tk.Frame(win, bg=C["panel"])
-        bf.pack(fill="x", padx=10, pady=8)
-        self.show_hidden = tk.BooleanVar(value=False)
-        tk.Checkbutton(sf, text="Show hidden", variable=self.show_hidden, command=self.refill, bg=C["panel"],
-                       fg=C["text"], selectcolor=C["black"], activebackground=C["panel"],
-                       activeforeground=C["text"]).pack(side="left")
-        self.info = tk.Label(sf, text="", bg=C["panel"], fg=C["dim"], font=(FONT, 8))
-        self.info.pack(side="left", padx=8)
-        tk.Label(sf, text="Right-click a plug-in to organise it", bg=C["panel"], fg=C["dim"],
-                 font=(FONT, 8)).pack(side="right")
-        Btn(bf, "Cancel", self.close).pack(side="right", padx=3)
-        Btn(bf, "Load", self.load).pack(side="right", padx=3)
-        Btn(bf, "Browse…", self.browse).pack(side="right", padx=3)
-        Btn(bf, "Rescan", self.rescan).pack(side="right", padx=3)
-        self.refill()
-        ent.focus_set()
-        self._poll()
-
-    # ---------------------------------------------------------------- data
-    @property
-    def mode(self):
-        return self.db.data.get("sort", "category")
-
-    def set_mode(self, key):
-        self._remember_open()
-        self.db.data["sort"] = key
-        self.refill()
-
-    def _wanted(self):
-        want = "instrument" if self.inst else "fx"
-        hidden = set(self.db.data["hidden"])
-        needle = self.q.get().strip().lower()
-        out = []
-        for p in self.db.paths:
-            i = self.db.info(p)
-            if i["kind"] != want or (p in hidden and not self.show_hidden.get()):
-                continue
-            if needle and needle not in i["name"].lower() and needle not in i["vendor"].lower() \
-                    and needle not in i["category"].lower():
-                continue
-            out.append((p, i))
-        return out
-
-    def _folder(self, parent, key, label):
-        iid = "F:" + key
-        is_open = key in self.db.data.setdefault("open", {}).get(self.mode, []) or bool(self.q.get().strip())
-        self.tree.insert(parent, "end", iid=iid, text="  " + label, open=is_open, tags=("folder",))
-        return iid
-
-    def _add(self, parent, p, i, info):
-        iid = f"P{len(self.iid_path)}"
-        self.iid_path[iid] = p
-        tags = ("hidden",) if p in self.db.data["hidden"] else ()
-        star = "★ " if p in self.db.data["favorites"] else ""
-        self.tree.insert(parent, "end", iid=iid, text=star + i["name"], values=(info,), tags=tags)
-
-    def refill(self):
-        tree = self.tree
-        sel = self.selected()
-        tree.delete(*tree.get_children())
-        self.iid_path.clear()
-        mode = self.mode
-        for k, b in self.mode_btns.items():
-            b.set_on(k == mode)
-        items = self._wanted()
-        key_name = lambda pi: pi[1]["name"].lower()
-        heading = {"flat": "Vendor", "vendor": "Category", "category": "Vendor", "folder": "Vendor",
-                   "user": "Category"}[mode]
-        tree.heading("#0", text="Plug-in")
-        tree.heading("info", text=heading)
-        info_of = (lambda i: i["category"]) if heading == "Category" else (lambda i: i["vendor"])
-        favs = [pi for pi in items if pi[0] in self.db.data["favorites"]]
-        if favs:
-            f = self._folder("", "★", "★ Favorites")
-            for p, i in sorted(favs, key=key_name):
-                self._add(f, p, i, info_of(i))
-        if mode == "flat":
-            for p, i in sorted(items, key=key_name):
-                self._add("", p, i, info_of(i))
-        elif mode in ("vendor", "category"):
-            groups = {}
-            for p, i in items:
-                groups.setdefault(i[mode], []).append((p, i))
-            order = plugindb.INST_CATEGORIES if self.inst else plugindb.FX_CATEGORIES
-            def gkey(g):
-                if mode == "category":
-                    return (g == "Other", order.index(g) if g in order else len(order), g.lower())
-                return (g == "Unknown vendor", g.lower())
-            for g in sorted(groups, key=gkey):
-                f = self._folder("", f"{mode}:{g}", g)
-                for p, i in sorted(groups[g], key=key_name):
-                    self._add(f, p, i, info_of(i))
-        elif mode == "folder":
-            groups, loose = {}, []
-            for p, i in items:
-                rel = self._rel_dir(p)
-                (groups.setdefault(rel, []) if rel else loose).append((p, i))
-            for g in sorted(groups, key=str.lower):
-                f = self._folder("", f"folder:{g}", g)
-                for p, i in sorted(groups[g], key=key_name):
-                    self._add(f, p, i, info_of(i))
-            for p, i in sorted(loose, key=key_name):
-                self._add("", p, i, info_of(i))
-        else:  # user folders, then whatever isn't sorted yet
-            folders = self.db.data["folders"]
-            inside = set()
-            for g in sorted(folders, key=str.lower):
-                f = self._folder("", f"user:{g}", g)
-                for p, i in sorted(((p, i) for p, i in items if p in folders[g]), key=key_name):
-                    self._add(f, p, i, info_of(i))
-                    inside.add(p)
-            for p, i in sorted(((p, i) for p, i in items if p not in inside), key=key_name):
-                self._add("", p, i, info_of(i))
-        if sel is not None:
-            for iid, p in self.iid_path.items():
-                if p == sel:
-                    tree.selection_set(iid)
-                    tree.see(iid)
-                    break
-        self._update_info(len(items))
-
-    def _rel_dir(self, p):
-        d = os.path.dirname(p)
-        for r in self.db.roots:
-            try:
-                rel = os.path.relpath(d, r)
-            except ValueError:
-                continue
-            if not rel.startswith(".."):
-                return "" if rel == "." else rel
-        return d
-
-    def _update_info(self, n=None):
-        if n is not None:
-            self._count = n
-        st = self.app.scan_state
-        txt = f"{self._count} plug-ins"
-        if st is not None:
-            txt += f"  ·  reading plug-in info {st[0]}/{st[1]}…" if st[1] else "  ·  reading plug-in info…"
-        self.info.configure(text=txt)
-
-    def _poll(self):
-        if not self.win.winfo_exists():
-            return
-        st = self.app.scan_state
-        if self._scan_seen is not None and st is None:
-            self.refill()  # the scan has just finished: categories and vendors are final
-        self._scan_seen = st
-        self._update_info()
-        self.win.after(400, self._poll)
-
-    def _remember_open(self):
-        try:
-            opened = [iid[2:] for iid in self.tree.get_children("") if iid.startswith("F:")
-                      and self.tree.item(iid, "open")]
-        except tk.TclError:
-            return
-        if not self.q.get().strip():
-            self.db.data.setdefault("open", {})[self.mode] = opened
-
-    def selected(self):
-        sel = self.tree.selection()
-        return self.iid_path.get(sel[0]) if sel else None
-
-    # ------------------------------------------------------------- actions
-    def close(self):
-        self._remember_open()
-        self.db.save()
-        self.win.destroy()
-
-    def load(self, path=None):
-        p = path or self.selected()
-        if not p:
-            return
-        self.close()
-        self.app.load_vst3_into(self.btn, p)
-
-    def _double(self, e):
-        iid = self.tree.identify_row(e.y)
-        if iid in self.iid_path:
-            self.load(self.iid_path[iid])
-            return "break"
-
-    def browse(self):
-        p = filedialog.askopenfilename(parent=self.win, title="VST3 instrument" if self.inst else "VST3 plug-in",
-                                       filetypes=[("VST3", "*.vst3"), ("All", "*.*")])
-        if p:
-            self.db.add_path(os.path.normpath(p))
-            self.load(os.path.normpath(p))
-
-    def rescan(self):
-        self.db.paths = plugindb.find_plugins(self.db.roots)
-        self.app.start_plugin_scan()
-        self._scan_seen = self.app.scan_state
-        self.refill()
-
-    # --------------------------------------------------------- organising
-    def _ask(self, title, prompt, initial=""):
-        return simpledialog.askstring(title, prompt, initialvalue=initial, parent=self.win)
-
-    def _context(self, e):
-        iid = self.tree.identify_row(e.y)
-        m = tk.Menu(self.win, tearoff=0)
-        if iid in self.iid_path:
-            self.tree.selection_set(iid)
-            p = self.iid_path[iid]
-            i = self.db.info(p)
-            m.add_command(label=f"Load {i['name']}", command=lambda: self.load(p))
-            m.add_separator()
-            fav = p in self.db.data["favorites"]
-            m.add_command(label="Remove from Favorites" if fav else "Add to Favorites",
-                          command=lambda: (self.db.toggle("favorites", p), self.refill()))
-            cats = tk.Menu(m, tearoff=0)
-            known = plugindb.INST_CATEGORIES if self.inst else plugindb.FX_CATEGORIES
-            extra = sorted({self.db.info(x)["category"] for x in self.db.paths} - set(known))
-            for c in known + extra:
-                cats.add_radiobutton(label=c, value=c, variable=tk.StringVar(value=i["category"]),
-                                     command=lambda c=c: self._set(p, category=c))
-            cats.add_separator()
-            cats.add_command(label="New category…", command=lambda: self._new_category(p))
-            cats.add_command(label="Automatic", command=lambda: self._reset(p, "category"))
-            m.add_cascade(label="Category", menu=cats)
-            m.add_command(label="Vendor…", command=lambda: self._edit_vendor(p, i["vendor"]))
-            kind = tk.Menu(m, tearoff=0)
-            kind.add_command(label="Effect", command=lambda: self._set(p, kind="fx"))
-            kind.add_command(label="Instrument", command=lambda: self._set(p, kind="instrument"))
-            m.add_cascade(label="Type", menu=kind)
-            fm = tk.Menu(m, tearoff=0)
-            for g in sorted(self.db.data["folders"], key=str.lower):
-                fm.add_command(label=g, command=lambda g=g: self._move(p, g))
-            if self.db.data["folders"]:
-                fm.add_separator()
-            fm.add_command(label="New folder…", command=lambda: self._move(p, self._new_folder()))
-            if self.db.user_folder(p):
-                fm.add_command(label="Take out of its folder", command=lambda: self._move(p, None))
-            m.add_cascade(label="Move to folder (User)", menu=fm)
-            hid = p in self.db.data["hidden"]
-            m.add_command(label="Show" if hid else "Hide", command=lambda: (self.db.toggle("hidden", p), self.refill()))
-        elif iid.startswith("F:user:"):
-            g = iid[len("F:user:"):]
-            m.add_command(label="New folder…", command=lambda: (self._new_folder(), self.refill()))
-            m.add_command(label="Rename folder…", command=lambda: self._rename_folder(g))
-            m.add_command(label="Delete folder", command=lambda: self._delete_folder(g))
-        else:
-            m.add_command(label="New folder (User view)…", command=lambda: (self._new_folder(), self.set_mode("user")))
-        m.tk_popup(e.x_root, e.y_root)
-
-    def _set(self, p, **kw):
-        self.db.set_override(p, **kw)
-        self.refill()
-
-    def _reset(self, p, key):
-        self.db.data["overrides"].get(p, {}).pop(key, None)
-        self.db.save()
-        self.refill()
-
-    def _new_category(self, p):
-        c = self._ask("Category", "New category name:")
-        if c and c.strip():
-            self._set(p, category=c.strip())
-
-    def _edit_vendor(self, p, cur):
-        v = self._ask("Vendor", "Vendor name:", cur)
-        if v and v.strip():
-            self._set(p, vendor=v.strip())
-
-    def _new_folder(self):
-        g = self._ask("New folder", "Folder name:")
-        if g and g.strip():
-            g = g.strip()
-            self.db.data["folders"].setdefault(g, [])
-            opened = self.db.data.setdefault("open", {}).setdefault("user", [])
-            if "user:" + g not in opened:
-                opened.append("user:" + g)
-            self.db.save()
-            return g
-        return None
-
-    def _move(self, p, g):
-        if g is None and not self.db.user_folder(p):
-            return
-        self.db.move_to_folder(p, g)
-        self.refill()
-
-    def _rename_folder(self, g):
-        n = self._ask("Rename folder", "New name:", g)
-        if n and n.strip() and n.strip() != g:
-            f = self.db.data["folders"]
-            f[n.strip()] = f.pop(g, []) + f.get(n.strip(), [])
-            self.db.save()
-            self.refill()
-
-    def _delete_folder(self, g):
-        self.db.data["folders"].pop(g, None)  # its plug-ins go back to the unsorted list
-        self.db.save()
-        self.refill()
-
-    # ------------------------------------------------- drag to a user folder
-    def _press(self, e):
-        iid = self.tree.identify_row(e.y)
-        self._drag = iid if iid in self.iid_path and self.mode == "user" else None
-        self._dragging = False
-
-    def _motion(self, e):
-        if self._drag and not self._dragging:
-            self._dragging = True
-            self.tree.configure(cursor="fleur")
-
-    def _release(self, e):
-        if not self._drag or not getattr(self, "_dragging", False):
-            self._drag = None
-            return
-        self.tree.configure(cursor="")
-        p = self.iid_path[self._drag]
-        self._drag = None
-        self._dragging = False
-        tgt = self.tree.identify_row(e.y)
-        if not tgt:
-            folder = None
-        elif tgt.startswith("F:"):
-            folder = tgt
-        else:
-            folder = self.tree.parent(tgt) or None
-        if folder == "F:★":
-            if p not in self.db.data["favorites"]:
-                self.db.toggle("favorites", p)
-            self.refill()
-        elif folder and folder.startswith("F:user:"):
-            self._move(p, folder[len("F:user:"):])
-        elif folder is None:
-            self._move(p, None)
-
-
-# ============================================================== application
 class App:
     def __init__(self, root, mt):
         self.root = root
@@ -784,7 +388,7 @@ class App:
         self._keys()
         root.protocol("WM_DELETE_WINDOW", self.quit)
         self._start_audio()
-        self._start_midi()
+        self.start_midi()
         root.after(4000, self.start_plugin_scan)
         root.update_idletasks()
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
@@ -807,14 +411,14 @@ class App:
         except Exception:
             return {}
 
-    def _save_cfg(self):
+    def save_cfg(self):
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
                 json.dump(self.cfg, f, indent=2)
         except Exception:
             pass
 
-    def _open_stream(self, in_dev, out_dev, sr, block, exclusive=False):
+    def open_stream(self, in_dev, out_dev, sr, block, exclusive=False):
         e = self.engine
         self.mt.call(lambda: e.open_stream(in_dev, out_dev, sr, block, exclusive))
         e.lat_measured = self.cfg.get("measured", {}).get(e.stream_key)  # loopback result for this setup
@@ -837,16 +441,16 @@ class App:
         err = None
         for in_dev, out_dev, sr, block, excl in tries:
             try:
-                self._open_stream(in_dev, out_dev, sr, block, excl)
+                self.open_stream(in_dev, out_dev, sr, block, excl)
                 err = None
                 break
             except Exception as ex:
                 err = ex
         if err is not None or e.stream is None:
             messagebox.showwarning(APP, f"Could not open the audio device:\n{err}\n\nOpen Audio → Audio settings.")
-        self._inputs_changed()
+        self.inputs_changed()
 
-    def _start_midi(self):
+    def start_midi(self):
         """Opens the MIDI keyboard(s) chosen in Audio settings (default: all of them)."""
         if self.midi_in is not None:
             self.midi_in.close()
@@ -863,7 +467,7 @@ class App:
         except Exception as ex:
             self.engine.last_error = f"MIDI input: {ex}"
 
-    def _inputs_changed(self):
+    def inputs_changed(self):
         for s in self.strips:
             s.set_inputs(self.engine.nin)
 
@@ -1260,93 +864,19 @@ class App:
             fn()
         return "break"
 
-    def _shortcuts_changed(self):
+    def shortcuts_changed(self):
         self.cfg["shortcuts"] = self.keymap.to_config()
-        self._save_cfg()
+        self.save_cfg()
         self._menu()  # menu accelerators
 
     def shortcuts_dialog(self):
-        if getattr(self, "_sc_win", None) is not None and self._sc_win.winfo_exists():
-            self._sc_win.lift()
-            return
-        win = self._sc_win = tk.Toplevel(self.root, bg=C["panel"])
-        win.title("Keyboard shortcuts")
-        win.transient(self.root)
-        win.resizable(False, False)
-        tk.Label(win, text="Click a key, then press the new one (with Ctrl, Alt or Shift if you like).\n"
-                           "Esc cancels, right-click clears. Saved for next time.",
-                 bg=C["panel"], fg=C["dim"], font=(FONT, 8), justify="left").grid(
-            row=0, column=0, columnspan=3, sticky="w", padx=10, pady=(10, 6))
-        btns = {}
-        capturing = [None]
-        note = tk.Label(win, text="", bg=C["panel"], fg=C["amber"], font=(FONT, 8))
-
-        def paint():
-            for (a, c), b in btns.items():
-                keys = self.keymap.get(a)
-                b.configure(text=key_label(keys[c]) if c < len(keys) else "—")
-
-        def start(a, c):
-            paint()
-            capturing[0] = (a, c)
-            btns[(a, c)].configure(text="press a key…")
-            note.configure(text="")
-            win.focus_force()
-
-        def clear(a, c):
-            if self.keymap.clear(a, c):
-                self._shortcuts_changed()
-            capturing[0] = None
-            paint()
-
-        def on_key(ev):
-            if capturing[0] is None:
-                return None
-            k = key_from_event(ev)
-            if k is None:
-                return "break"  # a modifier alone: wait for the key itself
-            a, c = capturing[0]
-            capturing[0] = None
-            if k == "Escape":
-                paint()
-                return "break"
-            taken = self.keymap.assign(a, c, k)
-            if taken:
-                note.configure(text=f"{key_label(k)} was on “{Keymap.LABELS[taken]}”: moved here.")
-            self._shortcuts_changed()
-            paint()
-            return "break"
-
-        for r_, (a, label, _d) in enumerate(SHORTCUTS, 1):
-            tk.Label(win, text=label, bg=C["panel"], fg=C["text"], font=(FONT, 9), anchor="w").grid(
-                row=r_, column=0, sticky="w", padx=(10, 12), pady=1)
-            for c in range(2):
-                b = Btn(win, "", lambda a=a, c=c: start(a, c), font=(FONT, 8), width=14)
-                b.grid(row=r_, column=c + 1, padx=2, pady=1)
-                b.bind("<Button-3>", lambda e, a=a, c=c: clear(a, c))
-                btns[(a, c)] = b
-        n = len(SHORTCUTS) + 1
-        note.grid(row=n, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 0))
-        bf = tk.Frame(win, bg=C["panel"])
-        bf.grid(row=n + 1, column=0, columnspan=3, pady=10)
-
-        def reset():
-            self.keymap.reset()
-            self._shortcuts_changed()
-            note.configure(text="Default shortcuts restored.")
-            paint()
-
-        Btn(bf, "Reset to defaults", reset).pack(side="left", padx=4)
-        Btn(bf, "Close", win.destroy).pack(side="left", padx=4)
-        win.bind("<KeyPress>", on_key)
-        paint()
-        win.focus_force()
+        dialogs.shortcuts_dialog(self)
 
     # ---------------------------------------------------- performance meter
     def toggle_perf_meter(self):
         on = self.perf_var.get()
         self.cfg["perf_meter"] = on
-        self._save_cfg()
+        self.save_cfg()
         if on and not self.perf.winfo_manager():
             self.perf.pack(side="right", before=self.status)
         elif not on and self.perf.winfo_manager():
@@ -1558,7 +1088,7 @@ class App:
         e = self.engine
         e.metro_sound = self.metro_var.get()
         self.cfg["metro_sound"] = e.metro_sound
-        self._save_cfg()
+        self.save_cfg()
         e.dirty = True
         self.root.focus_set()
         if not e.metro or e.state != "play":  # let you hear it
@@ -1568,7 +1098,7 @@ class App:
         self.engine.metro_db = v
         self.cfg["metro_db"] = v
         self.engine.dirty = True
-        self._save_cfg()
+        self.save_cfg()
 
     def _preview_click(self):
         """Plays one accented beat of the chosen sound through the output."""
@@ -1888,7 +1418,7 @@ class App:
         e.pre_enabled = bool(on)
         self.pre_var.set(e.pre_enabled)
         self.cfg["pre_slots"] = e.pre_enabled
-        self._save_cfg()
+        self.save_cfg()
         for s in self.strips:
             s.show_pre(e.pre_enabled)
         self.root.update_idletasks()
@@ -1904,7 +1434,7 @@ class App:
             for s in e.all_fx():
                 s.idle = False
         self.cfg["auto_bypass"] = e.auto_bypass
-        self._save_cfg()
+        self.save_cfg()
 
     def custom_accent(self):
         col = colorchooser.askcolor(color=C["amber"], parent=self.root, title="Accent colour")[1]
@@ -1948,7 +1478,7 @@ class App:
         self._ui_cache.clear()
         self.accent_var.set(C["amber"])
         self.cfg["accent"] = C["amber"]
-        self._save_cfg()
+        self.save_cfg()
 
     def load_vst3_into(self, btn, path):
         if self._loading is not None:
@@ -2010,39 +1540,9 @@ class App:
 
             self.root.after(40, place)
             return
-        win = self.fx_windows.get(id(s))
-        if win is not None and win.winfo_exists():
-            win.lift()
-            return
-        win = tk.Toplevel(self.root, bg=C["panel"])
-        win.title(f"{btn.owner} – {s.name}")
-        win.transient(self.root)
-        win.resizable(False, False)
-        self.fx_windows[id(s)] = win
-        win.protocol("WM_DELETE_WINDOW", lambda: (self.fx_windows.pop(id(s), None), win.destroy()))
-        tk.Label(win, text=s.name.upper(), bg=C["panel"], fg=C["amber"], font=(FONT, 11, "bold")).pack(pady=(10, 4))
-        grid = tk.Frame(win, bg=C["panel"])
-        grid.pack(padx=12)
-        for i, p in enumerate(s.params):
-            v = s.values.get(p.label, p.default)
-            if p.log:
-                ratio = p.hi / p.lo
-                to_u = lambda x, p=p, r=ratio: math.log(x / p.lo) / math.log(r)
-                from_u = lambda u, p=p, r=ratio: p.lo * r ** u
-                k = Knob(grid, p.label, 0, 1, to_u(v), to_u(p.default), fmt=lambda u, p=p, f=from_u: p.fmt(f(u)),
-                         command=lambda u, i=i, f=from_u: self._fx_param(s, i, f(u)))
-            else:
-                k = Knob(grid, p.label, p.lo, p.hi, v, p.default, fmt=p.fmt, bipolar=p.lo < 0 < p.hi,
-                         command=lambda x, i=i: self._fx_param(s, i, x))
-            k.grid(row=i // 4, column=i % 4, padx=4, pady=4)
-        bf = tk.Frame(win, bg=C["panel"])
-        bf.pack(pady=10)
-        byp = Btn(bf, "BYPASS", lambda: (self.toggle_bypass(s), byp.set_on(s.bypass)), on_color=C["amber"])
-        byp.set_on(s.bypass)
-        byp.pack(side="left", padx=4)
-        Btn(bf, "Close", lambda: (self.fx_windows.pop(id(s), None), win.destroy())).pack(side="left", padx=4)
+        dialogs.fx_window(self, btn.owner, s)
 
-    def _fx_param(self, s, i, v):
+    def set_fx_param(self, s, i, v):
         s.set_value(i, v)
         self.engine.dirty = True
 
@@ -2103,40 +1603,7 @@ class App:
                                          initialfile="mixdown.wav", filetypes=[("WAV 24-bit", "*.wav")])
         if not p:
             return
-        self.mt.close_editor()
-        win = tk.Toplevel(self.root, bg=C["panel"])
-        win.title("Exporting…")
-        win.transient(self.root)
-        win.resizable(False, False)
-        tk.Label(win, text="Bouncing the mix (with tape character and inserts)…", bg=C["panel"], fg=C["text"]).pack(padx=20, pady=(16, 6))
-        bar = ttk.Progressbar(win, length=int(320 * theme.UI), maximum=1.0, style="N.Horizontal.TProgressbar")
-        bar.pack(padx=20, pady=(0, 16))
-        st = {"p": 0.0, "done": False, "err": None, "cancel": False}
-        win.protocol("WM_DELETE_WINDOW", lambda: st.update(cancel=True))
-
-        def work():
-            try:
-                out = e.render_mix(start, end, progress=lambda f: st.update(p=f), cancel=lambda: st["cancel"])
-                if out is not None:
-                    wavio.write_wav(p, out, e.sr, 24)
-            except Exception as ex:
-                st["err"] = ex
-            st["done"] = True
-
-        threading.Thread(target=work, daemon=True).start()
-
-        def poll():
-            bar["value"] = st["p"]
-            if st["done"]:
-                win.destroy()
-                if st["err"]:
-                    messagebox.showerror(APP, f"Export failed:\n{st['err']}")
-                elif not st["cancel"]:
-                    self.flash_status(f"Mixdown exported: {p}")
-            else:
-                self.root.after(80, poll)
-
-        poll()
+        dialogs.export_mix_window(self, start, end, p)
 
     # -------------------------------------------------------------- sessions
     def _confirm_discard(self):
@@ -2317,241 +1784,13 @@ class App:
 
     # ----------------------------------------------------------- dialogs
     def audio_dialog(self):
-        if sd is None:
-            messagebox.showerror(APP, "The sounddevice module is not available.")
-            return
-        e = self.engine
-        win = tk.Toplevel(self.root, bg=C["panel"])
-        win.title("Audio settings")
-        win.transient(self.root)
-        win.grab_set()
-        apis = sd.query_hostapis()
-        devs = sd.query_devices()
-        api_names = [a["name"] for a in apis]
-        pad = dict(padx=10, pady=5, sticky="w")
-
-        def lab(r, t):
-            tk.Label(win, text=t, bg=C["panel"], fg=C["text"]).grid(row=r, column=0, **pad)
-
-        lab(0, "Driver type")
-        api_var = tk.StringVar()
-        api_cb = ttk.Combobox(win, textvariable=api_var, values=api_names, state="readonly", width=44)
-        api_cb.grid(row=0, column=1, **pad)
-        lab(1, "Input")
-        in_var = tk.StringVar()
-        in_cb = ttk.Combobox(win, textvariable=in_var, state="readonly", width=44)
-        in_cb.grid(row=1, column=1, **pad)
-        lab(2, "Output")
-        out_var = tk.StringVar()
-        out_cb = ttk.Combobox(win, textvariable=out_var, state="readonly", width=44)
-        out_cb.grid(row=2, column=1, **pad)
-        lab(3, "Sample rate")
-        sr_var = tk.StringVar(value=str(e.sr))
-        ttk.Combobox(win, textvariable=sr_var, values=["44100", "48000", "88200", "96000"], width=10).grid(row=3, column=1, **pad)
-        lab(4, "Buffer size")
-        blk = self.cfg.get("block", 512)
-        bl_var = tk.StringVar(value="Auto" if not blk else str(blk))
-        ttk.Combobox(win, textvariable=bl_var, values=["Auto", "64", "128", "256", "512", "1024", "2048"],
-                     width=10).grid(row=4, column=1, **pad)
-        lab(5, "Extra latency compensation (ms)")
-        lat_var = tk.StringVar(value=f"{e.lat_extra_ms:g}")
-        tk.Entry(win, textvariable=lat_var, width=10).grid(row=5, column=1, **pad)
-        excl_var = tk.BooleanVar(value=bool(self.cfg.get("exclusive", False)))
-        excl_cb = tk.Checkbutton(win, text="WASAPI exclusive mode (lower latency, other apps go silent)",
-                                 variable=excl_var, bg=C["panel"], fg=C["text"], selectcolor=C["black"],
-                                 activebackground=C["panel"], activeforeground=C["text"])
-        excl_cb.grid(row=6, column=0, columnspan=2, padx=10, pady=2, sticky="w")
-        lab(7, "MIDI input (keyboard)")
-        midi_names = midi.list_inputs()
-        midi_opts = ["All MIDI inputs", "(none)"] + midi_names
-        cur_midi = self.cfg.get("midi_in", "all")
-        midi_var = tk.StringVar(value={"all": "All MIDI inputs", "none": "(none)"}.get(cur_midi, cur_midi))
-        ttk.Combobox(win, textvariable=midi_var, values=midi_opts, state="readonly", width=44).grid(row=7, column=1, **pad)
-        lab(8, "Desktop audio from")
-        desk_srcs = desktop.list_sources()
-        default_lbl = f"Windows default output ({desktop.default_name()})" if desktop.available() else "(not available)"
-        desk_map = {default_lbl: None}
-        desk_map.update({name: did for did, name in desk_srcs})
-        cur_desk = self.cfg.get("desktop_src")
-        desk_var = tk.StringVar(value=next((k for k, v in desk_map.items() if v == cur_desk), default_lbl))
-        ttk.Combobox(win, textvariable=desk_var, values=list(desk_map), state="readonly", width=44).grid(
-            row=8, column=1, **pad)
-        note = tk.Label(win, bg=C["panel"], fg=C["dim"], justify="left")
-        note.grid(row=9, column=0, columnspan=2, padx=10, pady=8, sticky="w")
-        in_map, out_map = {}, {}
-
-        def fill(_e=None):
-            ai = api_names.index(api_var.get())
-            in_map.clear()
-            out_map.clear()
-            in_map["(none)"] = None
-            for i, d in enumerate(devs):
-                if d["hostapi"] != ai:
-                    continue
-                if d["max_input_channels"] > 0:
-                    in_map[f"{i}: {d['name']} ({d['max_input_channels']} in)"] = i
-                if d["max_output_channels"] > 0:
-                    out_map[f"{i}: {d['name']}"] = i
-            in_cb["values"] = list(in_map)
-            out_cb["values"] = list(out_map)
-            api = apis[ai]
-            di, do = api.get("default_input_device", -1), api.get("default_output_device", -1)
-            in_var.set(next((k for k, v in in_map.items() if v == di), "(none)"))
-            out_var.set(next((k for k, v in out_map.items() if v == do), next(iter(out_map), "")))
-            excl_cb.configure(state="normal" if "WASAPI" in api_names[ai] else "disabled")
-            if "ASIO" in api_names[ai]:
-                note.configure(text="ASIO: pick the same interface for input and output.\n"
-                                    "Use buffer size 'Auto' and set the smallest buffer that doesn't crackle\n"
-                                    "in the driver's own control panel (64–128 samples is typical).\n"
-                                    "16Nøni plays on the interface's outputs 1–2.")
-            else:
-                note.configure(text="Lowest latency: ASIO, then WASAPI exclusive, then WDM-KS. Avoid MME.\n"
-                                    "Input and output must use the same driver type.\n"
-                                    "Use Audio → Measure latency for sample-accurate overdubs.")
-
-        api_cb.bind("<<ComboboxSelected>>", fill)
-        cur_out = self.cfg.get("out_dev", sd.default.device[1])
-        try:
-            api_var.set(api_names[devs[cur_out]["hostapi"]])
-        except Exception:
-            api_var.set(api_names[0])
-        fill()
-        for k, v in in_map.items():
-            if v == self.cfg.get("in_dev", -99):
-                in_var.set(k)
-        for k, v in out_map.items():
-            if v == cur_out:
-                out_var.set(k)
-
-        def apply():
-            try:
-                sr = int(sr_var.get())
-                block = 0 if bl_var.get().lower() == "auto" else int(bl_var.get())
-                e.lat_extra_ms = float(lat_var.get().replace(",", "."))
-            except ValueError:
-                messagebox.showerror(APP, "Invalid values.", parent=win)
-                return
-            in_dev = in_map.get(in_var.get())
-            out_dev = out_map.get(out_var.get())
-            if out_dev is None:
-                messagebox.showerror(APP, "Pick an output device.", parent=win)
-                return
-            e.stop()
-            old_sr = e.sr
-            excl = bool(excl_var.get())
-            try:
-                self._open_stream(in_dev, out_dev, sr, block, excl)
-            except Exception as ex:
-                messagebox.showerror(APP, f"The device does not accept these settings:\n{ex}", parent=win)
-                return
-            mv = midi_var.get()
-            new_midi = {"All MIDI inputs": "all", "(none)": "none"}.get(mv, mv)
-            self.cfg.update(in_dev=in_dev, out_dev=out_dev, sr=sr, block=block, lat_extra_ms=e.lat_extra_ms,
-                            exclusive=excl, midi_in=new_midi, desktop_src=desk_map.get(desk_var.get()))
-            if e.desktop is not None:  # reopen on the newly chosen device
-                d, e.desktop = e.desktop, None
-                d.close()
-            self._save_cfg()
-            self._start_midi()
-            self._inputs_changed()
-            win.destroy()
-            if old_sr != sr and e.content_seconds() > 0:
-                messagebox.showinfo(APP, "The sample rate changed: audio already on tape will now play\n"
-                                         "faster or slower (like varispeed).")
-
-        bf = tk.Frame(win, bg=C["panel"])
-        bf.grid(row=10, column=0, columnspan=2, pady=10)
-        Btn(bf, "Apply", apply).pack(side="left", padx=5)
-        Btn(bf, "Cancel", win.destroy).pack(side="left", padx=5)
+        dialogs.audio_dialog(self)
 
     def measure_dialog(self):
-        e = self.engine
-        if e.stream is None or e.nin == 0:
-            messagebox.showwarning(APP, "Measuring needs an active input and output (Audio → Audio settings).")
-            return
-        win = tk.Toplevel(self.root, bg=C["panel"])
-        win.title("Measure latency")
-        win.transient(self.root)
-        win.grab_set()
-        tk.Label(win, justify="left", bg=C["panel"], fg=C["text"], text=(
-            "This measures the exact time your interface takes to play a sound and record it back,\n"
-            "so overdubs land sample-accurately on the tape.\n\n"
-            "1. Connect output 1 of the interface to an input with a cable\n"
-            "   (or hold a mic close to a speaker at moderate volume).\n"
-            "2. Turn the interface's direct monitoring down.\n"
-            "3. Pick that input and press Start: you will hear three short beeps.")).pack(padx=14, pady=(12, 6), anchor="w")
-        row = tk.Frame(win, bg=C["panel"])
-        row.pack(padx=14, anchor="w")
-        tk.Label(row, text="Input", bg=C["panel"], fg=C["text"]).pack(side="left")
-        ch_var = tk.StringVar(value="In 1")
-        ttk.Combobox(row, textvariable=ch_var, values=[f"In {i + 1}" for i in range(e.nin)], state="readonly",
-                     width=6, style="N.TCombobox").pack(side="left", padx=6)
-        rt = e.lat_measured if e.lat_measured is not None else e.lat_auto
-        res = tk.Label(win, bg=C["panel"], fg=C["amber"], justify="left",
-                       text=f"Current round trip: {rt / e.sr * 1000:.2f} ms "
-                            f"({'measured' if e.lat_measured is not None else 'reported by the driver'})")
-        res.pack(padx=14, pady=10, anchor="w")
-        bf = tk.Frame(win, bg=C["panel"])
-        bf.pack(pady=(0, 12))
-
-        def start():
-            ch = int(ch_var.get().split()[1]) - 1
-            e.start_measure(ch)
-            res.configure(text="Measuring…", fg=C["text"])
-            win.after(100, poll)
-
-        def poll():
-            try:
-                r = e.measure_result()
-            except Exception as ex:
-                res.configure(text=str(ex), fg=C["red"])
-                return
-            if r is None:
-                win.after(100, poll)
-                return
-            samples, q = r
-            e.lat_measured = samples
-            self.cfg.setdefault("measured", {})[e.stream_key] = samples
-            self._save_cfg()
-            res.configure(fg=C["green"], text=(
-                f"Round trip: {samples} samples = {samples / e.sr * 1000:.2f} ms "
-                f"(driver reported {e.lat_auto / e.sr * 1000:.2f} ms)\n"
-                "Saved for this device setup and used for every recording from now on."))
-
-        def reset():
-            e.lat_measured = None
-            self.cfg.get("measured", {}).pop(e.stream_key, None)
-            self._save_cfg()
-            res.configure(fg=C["amber"], text=f"Using the driver's figure: {e.lat_auto / e.sr * 1000:.2f} ms")
-
-        Btn(bf, "Start", start).pack(side="left", padx=4)
-        Btn(bf, "Use driver value", reset).pack(side="left", padx=4)
-        Btn(bf, "Close", win.destroy).pack(side="left", padx=4)
+        dialogs.measure_dialog(self)
 
     def help(self):
-        keys = "".join(f"  {' / '.join(key_label(k) for k in self.keymap.get(a))}  {lab}\n"
-                       for a, lab, _d in SHORTCUTS if self.keymap.get(a))
-        messagebox.showinfo(APP, (
-            "SHORTCUTS (Options → Keyboard shortcuts to change them)\n" + keys + "\n"
-            "  Record while playing: punch in / punch out. Rewind / fast forward: press again to stop.\n\n"
-            "RECORDING\n"
-            "  1. Pick the channel's input (In 1, In 2, In 1+2…)\n"
-            "  2. Press the channel's ● REC to arm it\n"
-            "  3. Press ● in the transport: it records over the tape (destructive)\n\n"
-            "INSERTS\n"
-            "  Four slots per track and on the master. Click an empty slot to add an\n"
-            "  effect, click a full one to edit it. Drag a slot to move it (onto an\n"
-            "  empty slot of another track: a copy). Right-click for bypass, copy,\n"
-            "  paste, remove.\n"
-            "  Plug-in latency is compensated automatically.\n\n"
-            "MONITOR\n"
-            "  Auto: input while stopped or recording, tape while playing\n"
-            "  Direct: zero-latency monitoring through your interface's direct\n"
-            "  monitor knob; 16Nøni never plays the input back\n\n"
-            "KNOBS\n"
-            "  Drag up/down (Shift = fine), mouse wheel, double-click = default\n"
-            "  Double-click a fader = 0 dB\n\n"
-            "Right-click a channel number to import, export or erase the track."))
+        messagebox.showinfo(APP, dialogs.help_text(self.keymap))
 
     # ------------------------------------------------------------- UI loop
     def _put(self, widget, **kw):
