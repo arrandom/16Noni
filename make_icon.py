@@ -6,6 +6,8 @@ import sys
 
 from PIL import Image
 
+# every size Windows asks for at 100/125/150/200% scaling, so it never has to resize
+SIZES = (16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 256)
 here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
 src = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, "logo.png")
 im = Image.open(src).convert("RGBA")
@@ -17,5 +19,5 @@ s = max(im.size)
 sq = Image.new("RGBA", (s, s), (0, 0, 0, 0))
 sq.paste(im, ((s - im.width) // 2, (s - im.height) // 2), im)
 sq.resize((256, 256), Image.LANCZOS).save(os.path.join(here, "icon.png"))
-sq.save(os.path.join(here, "16noni.ico"), sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+sq.save(os.path.join(here, "16noni.ico"), sizes=[(z, z) for z in SIZES])
 print("Icon written to", here)

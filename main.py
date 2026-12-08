@@ -3203,6 +3203,32 @@ def dark_titlebar(win):
         pass
 
 
+def win_icons(win):
+    """Windows: hands the window its big and small icons at the exact sizes for its screen
+    (Tk only sets the class icons, and the taskbar then blows the small one up: blurry)."""
+    ico = os.path.join(ASSETS, "16noni.ico")
+    if sys.platform != "win32" or getattr(win, "_icons_set", False) or not os.path.exists(ico):
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        win._icons_set = True
+        win.update_idletasks()
+        u = ctypes.windll.user32
+        u.LoadImageW.restype = wintypes.HANDLE
+        u.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        u.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        hwnd = int(win.wm_frame(), 16)
+        dpi = u.GetDpiForWindow(hwnd) or 96
+        for which, metric in ((1, 11), (0, 49)):  # ICON_BIG / SM_CXICON, ICON_SMALL / SM_CXSMICON
+            size = u.GetSystemMetricsForDpi(metric, dpi)
+            h = u.LoadImageW(None, ico, 1, size, size, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+            if h:
+                u.SendMessageW(hwnd, 0x80, which, h)  # WM_SETICON
+    except Exception:
+        pass
+
+
 def set_icon(root):
     ico, png = os.path.join(ASSETS, "16noni.ico"), os.path.join(ASSETS, "icon.png")
     try:
@@ -3230,9 +3256,10 @@ def main():
         try:
             root = tk.Tk()
             set_icon(root)
-            root.bind_class("Toplevel", "<Map>", lambda e: dark_titlebar(e.widget), add="+")
+            root.bind_class("Toplevel", "<Map>", lambda e: (dark_titlebar(e.widget), win_icons(e.widget)), add="+")
             App(root, mt)
             dark_titlebar(root)
+            win_icons(root)
             try:
                 root.state("zoomed")  # start maximised
             except tk.TclError:
