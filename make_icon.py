@@ -1,4 +1,4 @@
-"""(Needs Pillow: python -m pip install pillow.) Makes the app icon from a logo image: assets/icon.png (window) and assets/16noni.ico (exe).
+r"""(Needs Pillow: python -m pip install pillow.) Makes the app icon from a logo image: assets/icon.png (window) and assets/16noni.ico (exe).
 Usage: python make_icon.py path\to\logo.png   (then rebuild the app with crea_exe.bat)
 Transparent margins are trimmed; a non-square logo is centred on a transparent square."""
 import os
