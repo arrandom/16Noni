@@ -33,6 +33,7 @@ from engine import NUM_TRACKS, PRE_SLOTS, Engine, sd
 APP = "16Nøni"
 SESSION_EXT = ".16n"
 CONFIG_PATH = os.environ.get("NONI_CONFIG") or os.path.join(os.path.expanduser("~"), ".16noni.json")
+ASSETS = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "assets")
 PRESET_EXT = ".16np"
 PRESET_DIR = os.environ.get("NONI_PRESETS") or os.path.join(os.path.expanduser("~"), "Documents", "16Noni Presets")
 
@@ -98,9 +99,9 @@ def key_from_event(ev):
         sym = sym.lower()
     return "-".join(mods + [sym])
 
-C = dict(bg="#171513", panel="#221f1b", panel2="#2f2a24", line="#403a33", text="#eadfc8",
-         dim="#958a77", amber="#f2a63b", red="#e2432d", green="#86c351", yellow="#e5c33c",
-         black="#0c0b0a", blue="#63a9cf", tape="#4a3322", slot="#3a3226")
+C = dict(bg="#121213", panel="#1b1b1d", panel2="#28282b", line="#333336", text="#ebe9e6",
+         dim="#8e8c89", amber="#f2a63b", red="#e5483a", green="#7fca5e", yellow="#e8c547",
+         black="#0d0d0e", blue="#5eaad6", tape="#4a3322", slot="#3a3226", cap="#3d3d41")
 ACCENTS = [("Amber", "#f2a63b"), ("Red", "#e8553f"), ("Lime", "#a6d84a"), ("Green", "#4fc27a"),
            ("Teal", "#3cc6b8"), ("Blue", "#4f9fe8"), ("Violet", "#a07cf0"), ("Pink", "#ec6fae"),
            ("Gold", "#e3c44a"), ("Silver", "#c9cdd2")]
@@ -194,21 +195,37 @@ class MainThread:
 
 # ============================================================== widgets
 class Btn(tk.Label):
-    """Flat colourable button (tk.Button ignores colours on Windows)."""
+    """Flat button: a slightly lighter fill under the mouse, the accent (or its own colour)
+    when on. (tk.Button ignores colours on Windows.)"""
 
     def __init__(self, master, text, command=None, on_color=None, font=None, width=None,
                  padx=8, pady=3, bg=None):
         self.off_bg = bg or C["panel2"]
         self.on_color = on_color or C["amber"]
         super().__init__(master, text=text, bg=self.off_bg, fg=C["text"], font=font or (FONT, 9, "bold"),
-                         padx=padx, pady=pady, cursor="hand2", relief="raised", bd=1, width=width)
+                         padx=padx, pady=pady + 1, cursor="hand2", relief="flat", bd=0, width=width)
         self.command = command
         self.on = False
+        self.hover = False
+        self.pressed = False
         self.bind("<Button-1>", self._click)
-        self.bind("<Enter>", lambda e: self.configure(relief="groove") if not self.on else None)
-        self.bind("<Leave>", lambda e: self.configure(relief="sunken" if self.on else "raised"))
+        self.bind("<ButtonRelease-1>", lambda e: self._state(pressed=False))
+        self.bind("<Enter>", lambda e: self._state(hover=True))
+        self.bind("<Leave>", lambda e: self._state(hover=False, pressed=False))
+
+    def _state(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+        self.paint()
+
+    def paint(self):
+        base = self.on_color if self.on else self.off_bg
+        lift = 0.22 if self.pressed else (0.10 if self.hover else 0.0)
+        bg = _mix("#ffffff", base, lift) if lift else base
+        self.configure(bg=bg, fg=C["black"] if self.on else C["text"])
 
     def _click(self, _e):
+        self._state(pressed=True)
         if self.command:
             self.command()
 
@@ -216,8 +233,7 @@ class Btn(tk.Label):
         if on == self.on:
             return
         self.on = on
-        self.configure(bg=self.on_color if on else self.off_bg,
-                       fg=C["black"] if on else C["text"], relief="sunken" if on else "raised")
+        self.paint()
 
 
 class Knob(tk.Canvas):
@@ -271,17 +287,18 @@ class Knob(tk.Canvas):
         self.delete("all")
         s = self.size
         cx, cy, r = self.w / 2, s / 2 + 3 * UI, s / 2 - 3 * UI
+        lw = max(2, int(2.5 * UI))
         self.create_arc(cx - r, cy - r, cx + r, cy + r, start=-45, extent=270, style="arc",
-                        outline=C["line"], width=3)
+                        outline=C["line"], width=lw)
         f = self._frac()
         if self.bipolar:
             self.create_arc(cx - r, cy - r, cx + r, cy + r, start=90, extent=-(f - 0.5) * 270,
-                            style="arc", outline=C["amber"], width=3)
+                            style="arc", outline=C["amber"], width=lw)
         else:
             self.create_arc(cx - r, cy - r, cx + r, cy + r, start=225, extent=-f * 270,
-                            style="arc", outline=C["amber"], width=3)
+                            style="arc", outline=C["amber"], width=lw)
         rb = r - 6 * UI
-        self.create_oval(cx - rb, cy - rb, cx + rb, cy + rb, fill="#3b352e", outline="#5a534a", width=1)
+        self.create_oval(cx - rb, cy - rb, cx + rb, cy + rb, fill=C["cap"], outline="")
         ang = math.radians(225 - f * 270)
         self.create_line(cx + math.cos(ang) * rb * 0.25, cy - math.sin(ang) * rb * 0.25,
                          cx + math.cos(ang) * rb * 0.9, cy - math.sin(ang) * rb * 0.9,
@@ -312,7 +329,7 @@ class Meter(tk.Canvas):
         self.delete("tick")
         for db in (-6, -12, -24, -36, -48):
             y = self._y(db)
-            self.create_line(0, y, self.w, y, fill="#24211d", tags="tick")
+            self.create_line(0, y, self.w, y, fill=_mix(C["line"], C["black"], 0.6), tags="tick")
         self.tag_lower("tick")
 
     def resize(self, h, w=None):
@@ -348,20 +365,98 @@ class Meter(tk.Canvas):
         self.itemconfigure(self.pk, fill=C["red"] if self.hold >= 0.999 else C["text"])
 
 
+class Fader(tk.Canvas):
+    """Flat vertical fader, +6 to -60 dB in 0.5 dB steps: a thin slot and a cap that turns
+    to the accent colour under the mouse. Drag (Shift = fine), click the slot to jump,
+    mouse wheel, double-click = 0 dB. command(value) runs whenever the value changes."""
+    HI, LO = 6.0, -60.0
+
+    def __init__(self, master, command, length=150):
+        self.th = int(16 * UI)
+        self.cap_h = int(30 * UI)
+        self.length = int(length)
+        self.command = command
+        self.value = 0.0
+        self.hover = self.dragging = False
+        super().__init__(master, width=self.th, height=self.length, bg=master.cget("bg"),
+                         highlightthickness=0, cursor="hand2")
+        self.bind("<Enter>", lambda e: self._look(hover=True))
+        self.bind("<Leave>", lambda e: self._look(hover=False))
+        self.bind("<ButtonPress-1>", self._press)
+        self.bind("<B1-Motion>", self._drag)
+        self.bind("<ButtonRelease-1>", lambda e: self._look(dragging=False))
+        self.bind("<Double-Button-1>", lambda e: (self.set(0.0), "break")[1])
+        self.bind("<MouseWheel>", lambda e: self.set(self.value + (0.5 if e.delta > 0 else -0.5)))
+        self._draw()
+
+    # Tk-like options: length (travel) and width (thickness)
+    def configure(self, cnf=None, **kw):
+        redraw = False
+        if "length" in kw:
+            self.length = int(kw.pop("length"))
+            kw["height"] = self.length
+            redraw = True
+        if "width" in kw:
+            self.th = int(kw["width"])
+            redraw = True
+        r = super().configure(cnf, **kw) if (cnf or kw) else None
+        if redraw:
+            self._draw()
+        return r
+
+    config = configure
+
+    def _travel(self):
+        return max(1, self.length - self.cap_h)
+
+    def _cap_y(self):
+        return (self.HI - self.value) / (self.HI - self.LO) * self._travel()
+
+    def _look(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+        self._draw()
+
+    def _press(self, e):
+        y = self._cap_y()
+        if not (y <= e.y <= y + self.cap_h):  # on the slot: the cap jumps there
+            self.set(self.HI - (e.y - self.cap_h / 2) / self._travel() * (self.HI - self.LO))
+        self._y0, self._v0 = e.y, self.value
+        self._look(dragging=True)
+
+    def _drag(self, e):
+        fine = 0.25 if (e.state & 0x0001) else 1.0
+        self.set(self._v0 + (self._y0 - e.y) / self._travel() * (self.HI - self.LO) * fine)
+
+    def set(self, v):
+        v = min(self.HI, max(self.LO, round(float(v) * 2) / 2))
+        if v == self.value and getattr(self, "_drawn", False):
+            return
+        self.value = v
+        self._draw()
+        if self.command:
+            self.command(v)
+
+    def get(self):
+        return self.value
+
+    def _draw(self):
+        self._drawn = True
+        self.delete("all")
+        w, L, ch = self.th, self.length, self.cap_h
+        sw = max(3, int(4 * UI))
+        self.create_rectangle(w / 2 - sw / 2, ch / 2, w / 2 + sw / 2, L - ch / 2, fill=C["black"], width=0)
+        y0 = (self.HI - 0.0) / (self.HI - self.LO) * self._travel() + ch / 2  # 0 dB mark
+        self.create_line(w * 0.15, y0, w * 0.85, y0, fill=C["line"])
+        y = self._cap_y()
+        hot = self.hover or self.dragging
+        self.create_rectangle(0, y, w, y + ch, fill=C["amber"] if hot else C["cap"], width=0)
+        self.create_line(w * 0.2, y + ch / 2, w * 0.8, y + ch / 2,
+                         fill=C["black"] if hot else C["text"], width=max(1, int(2 * UI)))
+
+
 def make_fader(master, command, length=150):
-    sc = tk.Scale(master, from_=6, to=-60, resolution=0.5, orient="vertical", length=length,
-                  showvalue=0, width=int(16 * UI), sliderlength=int(28 * UI), bg=C["panel2"], fg=C["text"],
-                  troughcolor=C["black"], highlightthickness=0, bd=0, activebackground=C["amber"],
-                  sliderrelief="raised", command=lambda v: command(float(v)), cursor="hand2")
-    sc.bind("<Double-Button-1>", lambda e: (sc.set(0), "break")[1])
-    sc.bind("<MouseWheel>", lambda e: sc.set(sc.get() + (0.5 if e.delta > 0 else -0.5)))
-    # Tk sinks the slider while it is dragged (its light edge flips to the bottom): a tag
-    # handled right after Tk's own bindings puts the raised look back at once.
-    tags = list(sc.bindtags())
-    tags.insert(tags.index("Scale") + 1, "FaderLook")
-    sc.bindtags(tuple(tags))
-    sc.bind_class("FaderLook", "<ButtonPress-1>", lambda e: e.widget.configure(sliderrelief="raised"))
-    return sc
+    return Fader(master, command, length)
 
 
 class FxSlotButton(tk.Label):
@@ -538,11 +633,11 @@ class Reels(tk.Canvas):
 # ============================================================== channel strip
 class Strip(tk.Frame):
     def __init__(self, master, app, idx):
-        super().__init__(master, bg=C["panel"], highlightthickness=1, highlightbackground=C["line"])
+        super().__init__(master, bg=C["panel"], highlightthickness=0)
         self.app, self.idx = app, idx
         tr = self.tr
 
-        self.num = tk.Label(self, text=str(idx + 1), bg=C["panel2"], fg=C["amber"], font=(FONT, 10, "bold"))
+        self.num = tk.Label(self, text=str(idx + 1), bg=C["panel"], fg=C["amber"], font=(FONT, 10, "bold"))
         self.num.pack(fill="x")
         self.name_var = tk.StringVar(value=tr.name)
         self.name = tk.Entry(self, textvariable=self.name_var, width=8, justify="center", bg=C["black"],
@@ -1256,10 +1351,17 @@ class App:
     def _style(self):
         st = ttk.Style(self.root)
         st.theme_use("clam")
-        st.configure("N.TCombobox", fieldbackground=C["black"], background=C["panel2"], foreground=C["text"],
-                     arrowcolor=C["text"], bordercolor=C["line"], lightcolor=C["panel2"], darkcolor=C["panel2"])
+        st.configure("N.TCombobox", fieldbackground=C["black"], background=C["black"], foreground=C["text"],
+                     arrowcolor=C["dim"], bordercolor=C["black"], lightcolor=C["black"], darkcolor=C["black"],
+                     relief="flat", borderwidth=0, arrowsize=int(11 * UI), padding=(4, 1))
         st.map("N.TCombobox", fieldbackground=[("readonly", C["black"])], foreground=[("readonly", C["text"])],
-               selectbackground=[("readonly", C["black"])], selectforeground=[("readonly", C["text"])])
+               selectbackground=[("readonly", C["black"])], selectforeground=[("readonly", C["text"])],
+               background=[("active", C["panel2"])], arrowcolor=[("active", C["text"])],
+               bordercolor=[("focus", C["black"])], lightcolor=[("focus", C["black"])])
+        for k, v in (("background", C["panel2"]), ("foreground", C["text"]), ("activeBackground", C["cap"]),
+                     ("activeForeground", C["text"]), ("disabledForeground", C["dim"]), ("selectColor", C["amber"]),
+                     ("relief", "flat"), ("activeBorderWidth", 0), ("borderWidth", 0)):
+            self.root.option_add(f"*Menu.{k}", v)
         self.root.option_add("*TCombobox*Listbox.background", C["panel2"])
         self.root.option_add("*TCombobox*Listbox.foreground", C["text"])
         self.root.option_add("*TCombobox*Listbox.selectBackground", C["amber"])
@@ -1325,7 +1427,26 @@ class App:
         h = tk.Menu(m, tearoff=0)
         h.add_command(label="Controls and shortcuts", command=self.help)
         m.add_cascade(label="Help", menu=h)
-        self.root.configure(menu=m)
+        self._menubar(m)
+
+    def _menubar(self, m):
+        """The Windows menu bar can't be dark: the menus go in a flat bar drawn by the app."""
+        bar = getattr(self, "menu_bar", None)
+        if bar is None:
+            bar = self.menu_bar = tk.Frame(self.root, bg=C["bg"])
+            first = self.root.pack_slaves()
+            bar.pack(side="top", fill="x", before=first[0]) if first else bar.pack(side="top", fill="x")
+        for ch in bar.winfo_children():
+            ch.destroy()
+        self._menus = m
+        for i in range(m.index("end") + 1):
+            if m.type(i) != "cascade":
+                continue
+            label = m.entrycget(i, "label")
+            sub = self.root.nametowidget(m.entrycget(i, "menu"))
+            b = Btn(bar, label, None, font=(FONT, 9), padx=10, pady=2, bg=C["bg"])
+            b.command = lambda b=b, sub=sub: sub.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+            b.pack(side="left")
 
     def _build(self):
         e = self.engine
@@ -1333,13 +1454,13 @@ class App:
         top.pack(fill="x", padx=10, pady=(10, 6))
 
         # --- reels
-        rf = tk.Frame(top, bg=C["panel"], highlightthickness=1, highlightbackground=C["line"])
+        rf = tk.Frame(top, bg=C["panel"])
         rf.pack(side="left", fill="y")
         self.reels = Reels(rf)
         self.reels.pack(padx=6, pady=6)
 
         # --- tape character (packed before the transport so it never gets squeezed out)
-        kf = tk.Frame(top, bg=C["panel"], highlightthickness=1, highlightbackground=C["line"])
+        kf = tk.Frame(top, bg=C["panel"])
         kf.pack(side="right", fill="y")
         hdr = tk.Frame(kf, bg=C["panel"])
         hdr.pack(fill="x", padx=8, pady=(8, 2))
@@ -1376,7 +1497,7 @@ class App:
         Btn(mf, "UNDO TAKE", self.undo, font=(FONT, 7, "bold"), padx=4).pack(pady=(6, 0), fill="x")
 
         # --- transport
-        tf = tk.Frame(top, bg=C["panel"], highlightthickness=1, highlightbackground=C["line"])
+        tf = tk.Frame(top, bg=C["panel"])
         tf.pack(side="left", fill="both", expand=True, padx=10)
         head = tk.Frame(tf, bg=C["panel"])
         head.pack(fill="x", padx=12, pady=(10, 0))
@@ -1386,7 +1507,7 @@ class App:
         self.state_lbl = tk.Label(head, text="STOP", bg=C["panel2"], fg=C["dim"], font=(FONT, 9, "bold"), padx=10, width=7)
         self.state_lbl.pack(side="right")
 
-        cnt = tk.Frame(tf, bg=C["black"], highlightthickness=1, highlightbackground=C["line"])
+        cnt = tk.Frame(tf, bg=C["black"])
         cnt.pack(fill="x", padx=12, pady=8)
         self.counter = tk.Label(cnt, text="00:00.00", bg=C["black"], fg=C["amber"], font=(MONO, 34, "bold"))
         self.counter.pack(side="left", padx=12)
@@ -1462,12 +1583,12 @@ class App:
             s.show_pre(e.pre_enabled)
             self.strips.append(s)
         inner.grid_rowconfigure(0, weight=1)
-        ms = tk.Frame(inner, bg=C["panel"], highlightthickness=1, highlightbackground=C["amber"])
+        ms = tk.Frame(inner, bg=C["panel"])
         inner.grid_columnconfigure(NUM_TRACKS, minsize=int(7 * UI))  # gap before the master
         ms.grid(row=0, column=NUM_TRACKS + 1, sticky="nsew", padx=1)
         inner.grid_columnconfigure(NUM_TRACKS + 1, weight=1, uniform="strip")  # as wide as a track
         self.master_strip = ms
-        m_title = tk.Label(ms, text="MASTER", bg=C["panel2"], fg=C["amber"], font=(FONT, 10, "bold"))
+        m_title = tk.Label(ms, text="MASTER", bg=C["panel"], fg=C["amber"], font=(FONT, 10, "bold"))
         m_title.pack(fill="x")
         m_title.bind("<Button-3>", self._master_menu)
         tk.Label(ms, text="INSERTS", bg=C["panel"], fg=C["dim"], font=(FONT, 7, "bold")).pack(pady=(6, 1))
@@ -1500,8 +1621,8 @@ class App:
         self.perf = tk.Frame(sb, bg=C["black"])
         tk.Label(self.perf, text="CPU", bg=C["black"], fg=C["dim"], font=(FONT, 7, "bold")).pack(side="left", padx=(10, 4))
         self.perf_w, self.perf_h = int(110 * UI), int(8 * UI)
-        self.perf_cv = tk.Canvas(self.perf, width=self.perf_w, height=self.perf_h, bg="#0d0c0b",
-                                 highlightthickness=1, highlightbackground=C["line"])
+        self.perf_cv = tk.Canvas(self.perf, width=self.perf_w, height=self.perf_h, bg=C["panel2"],
+                                 highlightthickness=0)
         self.perf_cv.pack(side="left")
         self.perf_bar = self.perf_cv.create_rectangle(0, 0, 0, self.perf_h + 2, fill=C["green"], width=0)
         self.perf_pk = self.perf_cv.create_line(-5, 0, -5, self.perf_h + 2, fill=C["text"])
@@ -2310,11 +2431,11 @@ class App:
                         w.configure(**{o: swap[v]})
                     except tk.TclError:
                         pass
-            if isinstance(w, Btn) and w.on_color.lower() == old_acc:
-                w.on_color = C["amber"]
-                if w.on:
-                    w.configure(bg=w.on_color)
-            if isinstance(w, Knob):
+            if isinstance(w, Btn):
+                if w.on_color.lower() == old_acc:
+                    w.on_color = C["amber"]
+                w.paint()
+            if isinstance(w, (Knob, Fader)):
                 w._draw()
             if isinstance(w, FxSlotButton):
                 w._shown = ("recolour",)
@@ -3062,11 +3183,70 @@ def _crash_log(text):
         pass
 
 
+def dark_titlebar(win):
+    """Windows 10/11: dark title bar in the app's own background colour."""
+    if sys.platform != "win32" or getattr(win, "_dark_tb", False):
+        return
+    try:
+        import ctypes
+        win._dark_tb = True
+        win.update_idletasks()
+        hwnd = int(win.wm_frame(), 16)
+        dwm = ctypes.windll.dwmapi
+        on = ctypes.c_int(1)
+        if dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(on), 4) != 0:  # DWMWA_USE_IMMERSIVE_DARK_MODE
+            dwm.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(on), 4)       # (older Windows 10 builds)
+        bg = C["bg"]
+        cap = ctypes.c_int(int(bg[5:7] + bg[3:5] + bg[1:3], 16))           # COLORREF 0x00bbggrr
+        dwm.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(cap), 4)          # caption colour (Windows 11)
+    except Exception:
+        pass
+
+
+def win_icons(win):
+    """Windows: hands the window its big and small icons at the exact sizes for its screen
+    (Tk only sets the class icons, and the taskbar then blows the small one up: blurry)."""
+    ico = os.path.join(ASSETS, "16noni.ico")
+    if sys.platform != "win32" or getattr(win, "_icons_set", False) or not os.path.exists(ico):
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        win._icons_set = True
+        win.update_idletasks()
+        u = ctypes.windll.user32
+        u.LoadImageW.restype = wintypes.HANDLE
+        u.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        u.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        hwnd = int(win.wm_frame(), 16)
+        dpi = u.GetDpiForWindow(hwnd) or 96
+        for which, metric in ((1, 11), (0, 49)):  # ICON_BIG / SM_CXICON, ICON_SMALL / SM_CXSMICON
+            size = u.GetSystemMetricsForDpi(metric, dpi)
+            h = u.LoadImageW(None, ico, 1, size, size, 0x10)  # IMAGE_ICON, LR_LOADFROMFILE
+            if h:
+                u.SendMessageW(hwnd, 0x80, which, h)  # WM_SETICON
+    except Exception:
+        pass
+
+
+def set_icon(root):
+    ico, png = os.path.join(ASSETS, "16noni.ico"), os.path.join(ASSETS, "icon.png")
+    try:
+        if sys.platform == "win32" and os.path.exists(ico):
+            root.iconbitmap(default=ico)  # every window, dialogs included
+        elif os.path.exists(png):
+            root.iconphoto(True, tk.PhotoImage(file=png))
+    except tk.TclError:
+        pass
+
+
 def main():
     if sys.platform == "win32":
         try:
             import ctypes
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            # its own taskbar entry and icon (not Python's) when run from the source
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("16Noni.TapeRecorder")
         except Exception:
             pass
     winutil.boost_process()
@@ -3075,7 +3255,11 @@ def main():
     def ui():
         try:
             root = tk.Tk()
+            set_icon(root)
+            root.bind_class("Toplevel", "<Map>", lambda e: (dark_titlebar(e.widget), win_icons(e.widget)), add="+")
             App(root, mt)
+            dark_titlebar(root)
+            win_icons(root)
             try:
                 root.state("zoomed")  # start maximised
             except tk.TclError:
