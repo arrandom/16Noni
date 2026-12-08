@@ -10,7 +10,7 @@ import midi
 import theme
 import wavio
 from engine import sd
-from labels import APP
+from labels import APP, VERSION
 from shortcuts import SHORTCUTS, Keymap, key_from_event, key_label
 from theme import C, FONT
 from widgets import Btn, Knob
@@ -387,6 +387,7 @@ def help_text(keymap):
     keys = "".join(f"  {' / '.join(key_label(k) for k in keymap.get(a))}  {lab}\n"
                    for a, lab, _d in SHORTCUTS if keymap.get(a))
     return (
+        f"{APP} {VERSION}, free software under the GNU GPL v3.\n\n"
         "SHORTCUTS (Options → Keyboard shortcuts to change them)\n" + keys + "\n"
         "  Record while playing: punch in / punch out. Rewind / fast forward: press again to stop.\n\n"
         "RECORDING\n"

@@ -1,0 +1,100 @@
+# Tests every pull request; builds the app and its installer; publishes a release for a
+# version tag (git tag v0.1.0 && git push origin v0.1.0).
+name: Build
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -t . -v
+
+  build:
+    needs: test
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $v = python -c "import labels; print(labels.VERSION)"
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$v") {
+            throw "Tag $env:GITHUB_REF_NAME does not match VERSION $v in labels.py"
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build the app
+        run: >
+          python -m PyInstaller --noconfirm --windowed --name 16Noni
+          --icon assets\16noni.ico --add-data "assets;assets"
+          --collect-all pedalboard --collect-data sounddevice --collect-all soundcard main.py
+
+      - name: Portable zip
+        shell: pwsh
+        run: |
+          Copy-Item LICENSE dist\16Noni\LICENSE.txt
+          Copy-Item THIRD_PARTY_NOTICES.md dist\16Noni\THIRD_PARTY_NOTICES.txt
+          Compress-Archive -Path dist\16Noni -DestinationPath "16Noni-${{ steps.version.outputs.version }}-portable.zip"
+          Remove-Item dist\16Noni\LICENSE.txt, dist\16Noni\THIRD_PARTY_NOTICES.txt
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=${{ steps.version.outputs.version }}" installer\16Noni.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 16Noni-${{ steps.version.outputs.version }}
+          path: |
+            installer/Output/*.exe
+            16Noni-*-portable.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: 16Noni-${{ needs.build.outputs.version }}
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+          --title "16Nøni ${{ needs.build.outputs.version }}" --generate-notes
+          installer/Output/*.exe 16Noni-*-portable.zip

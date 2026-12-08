@@ -4,10 +4,21 @@ A 16-track recorder that behaves like a tape machine: destructive recording (pun
 over the tape), a wind/rewind transport, tape character (saturation, wow, flutter, hiss,
 age, damage), varispeed, four insert slots per track and on the master, and a 16-channel mixer.
 
-## Running it
-- **App:** `dist\16Noni\16Noni.exe` (copy the whole `dist\16Noni` folder; Python is not needed).
+## Download (Windows 10/11, 64-bit)
+Get the latest version from the [Releases page](https://github.com/arrandom/16Noni/releases):
+- **`16Noni-<version>-setup.exe`**: the installer. It installs for your user only (no
+  administrator rights needed; it can also install for all users), adds 16Nøni to the
+  Start menu and can be removed from *Settings → Apps*.
+- **`16Noni-<version>-portable.zip`**: no installation; unzip it anywhere and run `16Noni.exe`.
+
+The installer is not signed with a paid certificate, so Windows SmartScreen may say
+*"Windows protected your PC"*: click **More info → Run anyway**. Your settings are kept in
+`%USERPROFILE%\.16noni.json`; uninstalling leaves them (and your sessions) where they are.
+
+## Running from source
 - **From source:** double-click `avvia.bat` (needs Python 3.10+).
-- **Rebuild the app:** `crea_exe.bat`.
+- **Build the app:** `crea_exe.bat` (makes `dist\16Noni\16Noni.exe`).
+- **Build the installer:** `crea_installer.bat` (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)).
 - **Run the tests:** `run_tests.bat` (or `python -m unittest discover -s tests -t .`).
 
 On first launch open **Audio → Audio settings** and pick **ASIO** with your interface
@@ -211,3 +222,17 @@ Right-click a channel number to import a WAV, export the track or erase it.
 | `wavio.py`, `metronome.py`, `desktop.py`, `midi.py` | WAV files, click sounds, desktop audio, MIDI input |
 
 The `tests` folder holds the unit tests (Python's own `unittest`, nothing to install).
+
+## Contributing
+Bug reports and ideas are welcome in [Issues](https://github.com/arrandom/16Noni/issues);
+code through pull requests. Every pull request runs the tests and builds the installer on
+GitHub (Actions → Build): the result can be downloaded from the run to try it.
+To publish a version: set `VERSION` in `labels.py`, merge, then push a tag with the same
+number (`git tag v0.1.0` and `git push origin v0.1.0`): GitHub builds the installer and
+the portable zip and publishes them as a release.
+
+## License
+16Nøni is free software: you can redistribute it and/or modify it under the terms of the
+[GNU General Public License v3.0](LICENSE) (or, at your option, any later version).
+It comes with no warranty. The app bundles other open-source components, listed with their
+licenses in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

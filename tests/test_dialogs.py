@@ -17,6 +17,7 @@ class HelpTextTest(unittest.TestCase):
         self.assertIn("Num 0  Return to zero", text)
         self.assertNotIn("Tap tempo", text)          # no key: not listed
         self.assertIn("RECORDING", text)
+        self.assertIn(dialogs.VERSION, text.splitlines()[0])
 
 
 class FakeApp:
