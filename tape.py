@@ -14,9 +14,36 @@ except Exception:  # pragma: no cover
     pb = None
 
 F32 = np.float32
+WF_STEP = 8       # wow/flutter (< 30 Hz) is computed every 8 samples, then interpolated
+_GRIDS = {}
+
+
+def _grid(n, sr):
+    """Cached per block size: ramp = k/n (for gain/depth ramps over a block) and t = k/sr."""
+    g = _GRIDS.get((n, sr))
+    if g is None:
+        k = np.arange(n)
+        g = _GRIDS[(n, sr)] = (k / n, k / sr)
+    return g
+
+
+def _coarse_grid(n, sr):
+    """Cached: control points every WF_STEP samples (both ends included) for a block of n,
+    as (sample index, ramp k/n, time k/sr)."""
+    key = ("coarse", n, sr)
+    g = _GRIDS.get(key)
+    if g is None:
+        k = np.unique(np.append(np.arange(0, n, WF_STEP), n)).astype(float)
+        g = _GRIDS[key] = (k, k / n, k / sr, np.arange(n, dtype=float))
+    return g
 
 
 # ------------------------------------------------------------------ wow & flutter
+# components: wow (drifting), slow wow, reel wobble, capstan flutter and two harmonics
+_WF_FREQS = np.array([0.55, 0.13, 1.9, 9.0, 18.0, 27.0])
+_WF_DEVS = np.array([1.0, 0.45, 0.12, 1.0, 0.45, 0.25])   # share of the wow / flutter depth
+
+
 class WowFlutter:
     """Returns read-position offsets (in tape samples). Wow: slow, drifting, uneven
     capstan/reel speed. Flutter: capstan rotation and its harmonics."""
@@ -29,6 +56,7 @@ class WowFlutter:
         self.var = 1.0
         # per-machine (or per-track) speed of each wow/flutter component
         self.rate_mul = np.ones(6) if rate_mul is None else np.asarray(rate_mul, float)
+        self._freqs = _WF_FREQS.copy()
 
     def offsets(self, n, sr, wow, flutter, damage):
         rng = self.rng
@@ -40,18 +68,22 @@ class WowFlutter:
         self.var = min(1.8, max(0.25, self.var))
         wdep = 0.012 * wow ** 1.5 + 0.004 * damage       # peak pitch deviation (fraction)
         fdep = 0.006 * flutter ** 1.2 + 0.002 * damage
-        freqs = np.array([0.55 * (1 + 0.3 * math.tanh(self.drift)), 0.13, 1.9, 9.0, 18.0, 27.0]) * self.rate_mul
-        devs = np.array([wdep * self.var, wdep * 0.45, wdep * 0.12, fdep, fdep * 0.45, fdep * 0.25])
-        amps = devs * sr / (2 * math.pi * freqs)
-        t = np.arange(n) / sr
-        out = np.zeros(n)
-        for i in range(len(freqs)):
-            if amps[i] == 0 and self.amp[i] == 0:
-                self.ph[i] = (self.ph[i] + 2 * math.pi * freqs[i] * dt) % (2 * math.pi)
-                continue
-            a = np.linspace(self.amp[i], amps[i], n, endpoint=False)
-            out += a * np.sin(self.ph[i] + 2 * math.pi * freqs[i] * t)
-            self.ph[i] = (self.ph[i] + 2 * math.pi * freqs[i] * dt) % (2 * math.pi)
+        freqs = self._freqs * self.rate_mul
+        freqs[0] *= 1 + 0.3 * math.tanh(self.drift)       # the wow rate drifts
+        devs = _WF_DEVS * (wdep, wdep, wdep, fdep, fdep, fdep)
+        devs[0] *= self.var
+        w = (2 * math.pi) * freqs
+        amps = devs * sr / w
+        if wdep == 0 and fdep == 0 and not self.amp.any():
+            out = np.zeros(n)
+        else:
+            # every component is under 30 Hz: all of them at once, at control points every
+            # WF_STEP samples, then interpolated to the block
+            k, ramp, t, full = _coarse_grid(n, sr)
+            depth = self.amp[:, None] + (amps - self.amp)[:, None] * ramp   # depth glides over the block
+            ctl = (depth * np.sin(self.ph[:, None] + w[:, None] * t)).sum(axis=0)
+            out = np.interp(full, k, ctl)
+        self.ph = (self.ph + w * dt) % (2 * math.pi)
         self.amp = amps
         return out
 
@@ -83,6 +115,8 @@ class BuiltinTape:
             self.hiss_chain = pb.Pedalboard([pb.HighpassFilter(250), pb.LowpassFilter(12000)])
             self.drop_lp = pb.LowpassFilter(1800)
         self._set = {}
+        self._sat_key = self._age_key = None   # settings last applied (skip work when unchanged)
+        self._sat_curve = None
         self.am = 0.0
         self.am_db = 0.0
         self.drop_t = 0
@@ -103,14 +137,18 @@ class BuiltinTape:
         bias: small per-track asymmetry (alignment differences between tracks)."""
         if sat <= 0.001 or not self.ok:
             return x
-        emph = round(7.0 * sat, 2)
-        self._param("pre", self.pre, "gain_db", emph)
-        self._param("post", self.post, "gain_db", -emph)
+        key = (float(sat), float(bias))
+        if key != self._sat_key:  # knobs moved: new emphasis and curve
+            self._sat_key = key
+            sat, bias = key
+            emph = round(7.0 * sat, 2)
+            self._param("pre", self.pre, "gain_db", emph)
+            self._param("post", self.post, "gain_db", -emph)
+            d = 10 ** (sat * 18.0 / 20.0)           # up to +18 dB into the curve
+            b = (0.06 + bias) * sat                  # bias asymmetry -> even harmonics
+            self._sat_curve = (d, b, math.tanh(d * b), d ** 0.3)
+        d, b, tb, makeup = self._sat_curve
         x = self._run(self.pre, x, sr)
-        d = 10 ** (sat * 18.0 / 20.0)           # up to +18 dB into the curve
-        b = (0.06 + bias) * sat                  # bias asymmetry -> even harmonics
-        tb = math.tanh(d * b)
-        makeup = d ** 0.3
         y = ((np.tanh(d * (x + b)) - tb) / d * makeup).astype(F32)
         return self._run(self.post, y, sr)
 
@@ -127,12 +165,14 @@ class BuiltinTape:
         """Gap/spacing loss (HF roll-off), head bump, low cut and a duller top shelf."""
         if age <= 0.001 or not self.ok:
             return x
-        fc = round(20000 * (2400 / 20000) ** min(1.2, age), -1)
-        self._param("hp", self.age_hp, "cutoff_frequency_hz", round(20 + 45 * age, 1))
-        self._param("bump", self.bump, "gain_db", round(4.0 * age, 2))
-        self._param("lp1", self.lp1, "cutoff_frequency_hz", fc)
-        self._param("lp2", self.lp2, "cutoff_frequency_hz", min(20000.0, fc * 1.6))
-        self._param("shelf", self.shelf, "gain_db", round(-5.0 * age, 2))
+        if age != self._age_key:  # knob moved: new filter settings
+            self._age_key = age = float(age)
+            fc = round(20000 * (2400 / 20000) ** min(1.2, age), -1)
+            self._param("hp", self.age_hp, "cutoff_frequency_hz", round(20 + 45 * age, 1))
+            self._param("bump", self.bump, "gain_db", round(4.0 * age, 2))
+            self._param("lp1", self.lp1, "cutoff_frequency_hz", fc)
+            self._param("lp2", self.lp2, "cutoff_frequency_hz", min(20000.0, fc * 1.6))
+            self._param("shelf", self.shelf, "gain_db", round(-5.0 * age, 2))
         return self._run(self.age_chain, x, sr)
 
     def damage(self, x, sr, dmg):
@@ -146,24 +186,30 @@ class BuiltinTape:
         dt = n / sr
         self.am += -self.am * dt / 0.35 + rng.normal() * math.sqrt(dt) * 1.1
         am_db = -abs(self.am) * 2.5 * dmg
-        env = np.zeros(n)
         if self.drop_len <= 0 and rng.random() < dmg * 0.45 * dt:
             self.drop_len = int(sr * rng.uniform(0.04, 0.22))
             self.drop_t = 0
             self.drop_depth = rng.uniform(4.0, 14.0) * dmg ** 0.7
-        if self.drop_len > 0:
-            tt = (self.drop_t + np.arange(n)) / self.drop_len
-            env = np.sin(np.pi * np.clip(tt, 0.0, 1.0)) ** 2
-            self.drop_t += n
-            if self.drop_t >= self.drop_len:
-                self.drop_len = 0
-        gain_db = np.linspace(self.am_db, am_db, n, endpoint=False) - self.drop_depth * env
-        self.am_db = am_db
-        g = (10 ** (gain_db / 20)).astype(F32)
+            if self.ok:
+                self.drop_lp.reset()  # the filter only runs during dropouts
+        ramp, _t = _grid(n, sr)
+        db0, self.am_db = self.am_db, am_db
+        if self.drop_len <= 0:
+            # just the slow level wander (a fraction of a dB per block): a linear glide
+            g0, g1 = 10 ** (db0 / 20), 10 ** (am_db / 20)
+            return (x * (g0 + (g1 - g0) * ramp).astype(F32)).astype(F32)
+        # a dropout: duller and quieter, with a smooth envelope
+        tt = (self.drop_t + np.arange(n)) / self.drop_len
+        env = np.sin(np.pi * np.clip(tt, 0.0, 1.0)) ** 2
+        self.drop_t += n
+        if self.drop_t >= self.drop_len:
+            self.drop_len = 0
+        gain_db = db0 + (am_db - db0) * ramp - self.drop_depth * env
         if self.ok:
             lp = self._run(self.drop_lp, x, sr)
             k = (env * 0.85).astype(F32)
             x = x * (1 - k) + lp * k
+        g = (10 ** (gain_db / 20)).astype(F32)
         return (x * g).astype(F32)
 
 

@@ -1,0 +1,477 @@
+import math
+import unittest
+from types import SimpleNamespace
+
+import numpy as np
+
+import fx
+from engine import QUIET_HOLD, Engine
+from tests.util import N, SR, quiet_engine, run, sine
+
+F32 = np.float32
+needs_pedalboard = unittest.skipIf(not fx.BUILTINS, "pedalboard not installed")
+
+
+class FakeDelay:
+    """A plug-in that delays its input by `latency` samples and says so."""
+
+    def __init__(self, latency):
+        self.reported_latency_samples = latency
+        self.buf = None
+
+    def process(self, x, sr, reset=False):
+        if self.buf is None:
+            self.buf = np.zeros((x.shape[0], self.reported_latency_samples), F32)
+        y = np.concatenate([self.buf, x], axis=1)
+        self.buf = y[:, -self.reported_latency_samples:]
+        return y[:, :x.shape[1]]
+
+    def reset(self):
+        self.buf = None
+
+
+class Broken:
+    reported_latency_samples = 0
+
+    def process(self, x, sr, reset=False):
+        raise RuntimeError("crashed")
+
+    def reset(self):
+        pass
+
+
+def fake_slot(plugin, name="Fake"):
+    return fx.FxSlot("vst3", name, plugin, path="fake.vst3")
+
+
+class TransportTest(unittest.TestCase):
+    def test_play_stop(self):
+        e = quiet_engine()
+        e.toggle_play()
+        self.assertEqual(e.state, "play")
+        run(e, 3)
+        self.assertEqual(e.pos, 3 * N)
+        e.toggle_play()
+        self.assertEqual(e.state, "stop")
+        run(e, 3)
+        self.assertEqual(e.pos, 3 * N)
+
+    def test_locate_never_goes_below_zero(self):
+        e = quiet_engine()
+        e.locate(-5)
+        self.assertEqual(e.pos, 0.0)
+        e.locate(2.5)
+        self.assertEqual(e.pos, 2.5 * SR)
+
+    def test_fast_forward_and_brake(self):
+        e = quiet_engine()
+        e.wind(1)
+        self.assertEqual(e.state, "ff")
+        out = run(e, 400)                           # 4.3 s: past the 3.2 s run-up
+        self.assertFalse(out.any())                 # winding is silent
+        self.assertGreater(e.pos, 400 * N * 5)      # much faster than play
+        self.assertAlmostEqual(e.wind_v, e.wind_max)
+        e.stop(brake=True)
+        self.assertEqual(e.state, "brake")
+        before = e.pos
+        for _ in range(500):
+            e.process(None, N)
+            if e.state == "stop":
+                break
+        self.assertEqual(e.state, "stop")
+        self.assertGreater(e.pos, before)           # it coasted a little
+        self.assertEqual(e.wind_v, 0.0)
+
+    def test_rewind_stops_at_zero(self):
+        e = quiet_engine()
+        e.locate(0.2)
+        e.wind(-1)
+        run(e, 300)
+        self.assertEqual(e.pos, 0.0)
+        self.assertEqual(e.state, "stop")
+
+    def test_loop_wraps_to_a(self):
+        e = quiet_engine()
+        e.loop, e.loc_a, e.loc_b = True, 0.5, 1.0
+        e.locate(0.9)
+        e.play()
+        run(e, 12)
+        self.assertTrue(0.5 * SR <= e.pos < 1.0 * SR)
+
+    def test_loop_does_not_wrap_while_recording(self):
+        e = quiet_engine()
+        e.tracks[0].armed = True
+        e.loop, e.loc_a, e.loc_b = True, 0.5, 1.0
+        e.locate(0.9)
+        self.assertTrue(e.record())
+        run(e, 12, np.zeros((N, 2), F32))
+        self.assertGreater(e.pos, 1.0 * SR)
+
+
+class RecordTest(unittest.TestCase):
+    def test_nothing_armed(self):
+        e = quiet_engine()
+        self.assertFalse(e.record())
+        self.assertFalse(e.recording)
+
+    def test_no_inputs(self):
+        e = quiet_engine(nin=0)
+        e.tracks[0].armed = True
+        self.assertFalse(e.record())
+
+    def test_record_starts_the_tape(self):
+        e = quiet_engine()
+        e.tracks[0].armed = True
+        self.assertTrue(e.record())
+        self.assertEqual((e.state, e.recording), ("play", True))
+
+    def test_punch_in_and_out(self):
+        e = quiet_engine()
+        e.tracks[0].armed = True
+        e.play()
+        e.record()
+        self.assertTrue(e.recording)
+        e.record()
+        self.assertFalse(e.recording)
+        self.assertEqual(e.state, "play")
+
+    def record_ramp(self, e, blocks, chan=0):
+        ramp = (np.arange(blocks * N) / (blocks * N)).astype(F32)
+        e.record()
+        for b in range(blocks):
+            inp = np.zeros((N, 2), F32)
+            inp[:, chan] = ramp[b * N:(b + 1) * N]
+            e.process(inp, N)
+        e.stop()
+        return ramp
+
+    def test_take_lands_where_it_was_played(self):
+        """The round trip is taken back: what was heard at tape position p is recorded at p."""
+        e = quiet_engine()
+        e.lat_measured = 100
+        e.tracks[0].armed = True
+        ramp = self.record_ramp(e, 4)
+        got = e.tracks[0].tape.read(0, 4 * N - 100)
+        np.testing.assert_array_equal(got, ramp[100:])
+
+    def test_latency_includes_extra_and_master_inserts(self):
+        e = quiet_engine()
+        e.lat_auto, e.lat_extra_ms = 30, 1.0
+        e.master_fx[0] = fake_slot(FakeDelay(64))
+        self.assertEqual(e.latency_comp, 30 + 48 + 64)
+        e.lat_measured = 10
+        self.assertEqual(e.latency_comp, 10 + 48 + 64)
+
+    def test_input_choice(self):
+        e = quiet_engine()
+        e.tracks[3].armed = True
+        e.tracks[3].inputs = (1,)
+        ramp = self.record_ramp(e, 2, chan=1)
+        np.testing.assert_array_equal(e.tracks[3].tape.read(0, 2 * N), ramp)
+        self.assertEqual(e.tracks[0].tape.length, 0)
+
+    def test_input_signal_sums_pairs_and_wraps_missing_inputs(self):
+        e = quiet_engine(nin=4)
+        inp = np.tile(np.array([1, 2, 4, 8], F32), (N, 1))
+        self.assertEqual(e.input_signal(inp, (0, 1))[0], 3)
+        self.assertEqual(e.input_signal(inp, (2,))[0], 4)
+        self.assertEqual(e.input_signal(inp, (5,))[0], 2)   # In 6 on a 4-input card -> In 2
+
+    def test_undo_restores_what_was_there(self):
+        e = quiet_engine()
+        tape = e.tracks[0].tape
+        tape.write(0, np.full(4 * N, 0.5, F32))
+        e.tracks[0].armed = True
+        self.record_ramp(e, 3)
+        self.assertFalse(np.allclose(tape.read(0, 3 * N), 0.5))
+        self.assertTrue(e.undo_last_take())
+        np.testing.assert_array_equal(tape.read(0, 4 * N), np.full(4 * N, 0.5, F32))
+        self.assertFalse(e.undo_last_take())               # only once
+
+    def test_no_undo_while_recording(self):
+        e = quiet_engine()
+        e.tracks[0].armed = True
+        e.record()
+        e.process(np.zeros((N, 2), F32), N)
+        self.assertFalse(e.undo_last_take())
+
+    @needs_pedalboard
+    def test_pre_record_inserts_are_printed(self):
+        e = quiet_engine()
+        e.pre_enabled = True
+        tr = e.tracks[0]
+        tr.armed = True
+        tr.pre[0] = fx.make_builtin("Gain", {"GAIN": 6.0})
+        ramp = self.record_ramp(e, 2)
+        got = tr.tape.read(0, 2 * N)
+        np.testing.assert_allclose(got, ramp * 10 ** (6 / 20), rtol=1e-4, atol=1e-6)
+
+    def test_pre_record_latency_is_compensated(self):
+        e = quiet_engine()
+        e.pre_enabled = True
+        tr = e.tracks[0]
+        tr.armed = True
+        tr.pre[0] = fake_slot(FakeDelay(50))
+        ramp = self.record_ramp(e, 3)
+        np.testing.assert_allclose(tr.tape.read(0, 3 * N - 50), ramp[:3 * N - 50], atol=1e-7)
+
+
+class MixerTest(unittest.TestCase):
+    def setUp(self):
+        self.e = quiet_engine()
+        self.e.tracks[0].tape.write(0, np.full(20 * N, 0.5, F32))
+        self.e.play()
+
+    def out(self):
+        return self.e.process(None, N)
+
+    def test_centre_pan_law(self):
+        o = self.out()
+        np.testing.assert_allclose(o[:, 0], 0.5 * math.cos(math.pi / 4), rtol=1e-5)
+        np.testing.assert_allclose(o[:, 1], 0.5 * math.sin(math.pi / 4), rtol=1e-5)
+
+    def test_hard_left(self):
+        self.e.tracks[0].pan = -1.0
+        o = self.out()
+        np.testing.assert_allclose(o[:, 0], 0.5, rtol=1e-5)
+        np.testing.assert_allclose(o[:, 1], 0.0, atol=1e-7)
+
+    def test_fader_and_master(self):
+        self.e.tracks[0].pan = -1.0
+        self.e.tracks[0].fader_db = -6.0
+        self.e.master_db = -6.0
+        o = self.out()
+        np.testing.assert_allclose(o[:, 0], 0.5 * 10 ** (-12 / 20), rtol=1e-5)
+
+    def test_fader_bottom_is_silence(self):
+        self.e.tracks[0].fader_db = -60.0
+        self.assertFalse(self.out().any())
+
+    def test_mute(self):
+        self.e.tracks[0].mute = True
+        self.assertFalse(self.out().any())
+
+    def test_solo_silences_the_others(self):
+        self.e.tracks[1].solo = True
+        self.assertFalse(self.out().any())
+        self.e.tracks[0].solo = True
+        self.assertTrue(self.out().any())
+
+    def test_mono(self):
+        self.e.tracks[0].pan = -1.0
+        self.e.mono = True
+        o = self.out()
+        np.testing.assert_allclose(o[:, 0], 0.25, rtol=1e-5)
+        np.testing.assert_array_equal(o[:, 0], o[:, 1])
+
+    def test_stereo_track_pan_is_balance(self):
+        t = self.e.tracks[1]
+        t.tape.write(0, np.stack([np.full(20 * N, 0.4, F32), np.full(20 * N, -0.4, F32)]))
+        self.e.tracks[0].mute = True
+        t.pan = 0.5
+        o = self.out()
+        np.testing.assert_allclose(o[:, 0], 0.2, rtol=1e-5)
+        np.testing.assert_allclose(o[:, 1], -0.4, rtol=1e-5)
+
+    def test_output_is_clipped(self):
+        for t in self.e.tracks[1:6]:
+            t.tape.write(0, np.full(20 * N, 0.9, F32))
+        o = self.out()
+        self.assertLessEqual(np.abs(o).max(), 1.0)
+
+    def test_meters(self):
+        self.out()
+        self.assertAlmostEqual(self.e.tracks[0].peak, 0.5, places=5)
+        self.assertAlmostEqual(self.e.master_peak[0], 0.5 * math.cos(math.pi / 4), places=5)
+
+    def test_per_track_mode_with_tape_off_is_transparent(self):
+        a = self.out()
+        e = quiet_engine()
+        e.tape_engine = "builtin_tracks"
+        e.tracks[0].tape.write(0, np.full(20 * N, 0.5, F32))
+        e.play()
+        np.testing.assert_allclose(e.process(None, N), a, atol=1e-7)
+
+
+class ClickTest(unittest.TestCase):
+    def test_click_on_the_beat_and_outside_the_master(self):
+        e = quiet_engine()
+        e.metro, e.bpm = True, 120.0
+        e.play()
+        out = run(e, 50)[:, 0]                       # 0.53 s: beats at 0 and 0.5 s
+        beat = SR // 2
+        self.assertGreater(np.abs(out[:200]).max(), 0.1)
+        self.assertGreater(np.abs(out[beat:beat + 200]).max(), 0.1)
+        self.assertFalse(out[3000:beat - 10].any())
+        self.assertEqual(e.master_peak, [0.0, 0.0])  # master meters show the mix only
+        self.assertGreater(np.abs(out[:2000]).max(), np.abs(out[beat:beat + 2000]).max())  # accent
+
+    def test_click_level(self):
+        e = quiet_engine()
+        e.metro, e.metro_db = True, -20.0
+        e.play()
+        self.assertAlmostEqual(float(np.abs(run(e, 4)).max()), 0.1, delta=0.01)
+
+
+@needs_pedalboard
+class InsertTest(unittest.TestCase):
+    def test_idle_chain_goes_to_sleep_and_wakes_up(self):
+        e = quiet_engine()
+        tr = e.tracks[0]
+        tr.fx[0] = fx.make_builtin("Gain")
+        e.play()
+        run(e, int(QUIET_HOLD * SR / N) + 5)
+        self.assertTrue(tr.fx[0].idle)
+        tr.tape.write(0, sine(220, 60 * SR // 10))
+        e.process(None, N)
+        self.assertFalse(tr.fx[0].idle)
+
+    def test_auto_bypass_off(self):
+        e = quiet_engine()
+        e.auto_bypass = False
+        e.tracks[0].fx[0] = fx.make_builtin("Gain")
+        e.play()
+        run(e, int(QUIET_HOLD * SR / N) + 5)
+        self.assertFalse(e.tracks[0].fx[0].idle)
+
+    def test_eco_sleeps_muted_tracks(self):
+        e = quiet_engine()
+        tr = e.tracks[0]
+        tr.tape.write(0, sine(220, SR))
+        tr.fx[0] = fx.make_builtin("Gain")
+        e.eco, tr.mute = True, True
+        e.play()
+        e.process(None, N)
+        self.assertTrue(tr.fx[0].idle)
+        tr.mute = False
+        e.process(None, N)
+        self.assertFalse(tr.fx[0].idle)
+
+    def test_pre_inserts_run_only_on_armed_tracks(self):
+        e = quiet_engine()
+        e.pre_enabled = True
+        tr = e.tracks[0]
+        tr.pre[0] = fx.make_builtin("Gain")
+        inp = np.zeros((N, 2), F32)
+        e.process(inp, N)
+        self.assertTrue(tr.pre[0].idle)
+        tr.armed = True
+        e.process(inp, N)
+        self.assertFalse(tr.pre[0].idle)
+        e.pre_enabled = False
+        e.process(inp, N)
+        self.assertTrue(tr.pre[0].idle)
+
+    def test_insert_processes_the_track(self):
+        e = quiet_engine()
+        tr = e.tracks[0]
+        tr.tape.write(0, np.full(4 * N, 0.25, F32))
+        tr.pan = -1.0
+        tr.fx[0] = fx.make_builtin("Gain", {"GAIN": -6.0})
+        e.play()
+        np.testing.assert_allclose(e.process(None, N)[:, 0], 0.25 * 10 ** (-6 / 20), rtol=1e-4)
+
+
+class DelayCompensationTest(unittest.TestCase):
+    def test_track_inserts_are_read_ahead(self):
+        e = quiet_engine()
+        tr = e.tracks[0]
+        x = np.zeros(10 * N, F32)
+        x[1000] = 1.0
+        tr.tape.write(0, x)
+        tr.pan = -1.0
+        tr.fx[0] = fake_slot(FakeDelay(64))
+        e.auto_bypass = False
+        e.play()
+        out = run(e, 6)[:, 0]
+        self.assertEqual(int(np.argmax(out)), 1000)  # in time with the other tracks
+
+    def test_a_crashing_plugin_is_bypassed(self):
+        e = quiet_engine()
+        tr = e.tracks[0]
+        tr.tape.write(0, np.full(4 * N, 0.5, F32))
+        tr.pan = -1.0
+        tr.fx[0] = fake_slot(Broken(), "Broken")
+        e.play()
+        o = e.process(None, N)
+        self.assertTrue(tr.fx[0].bypass)
+        self.assertIn("crashed", tr.fx[0].error)
+        self.assertIn("Broken", e.last_error)
+        self.assertEqual(o.shape, (N, 2))
+        np.testing.assert_allclose(e.process(None, N)[:, 0], 0.5, rtol=1e-5)
+
+
+class RenderTest(unittest.TestCase):
+    def engine(self):
+        e = Engine()                       # the full tape sound, as exported
+        e.sr = SR
+        e.tracks[0].tape.write(0, sine(440, 2 * SR))
+        e.tracks[5].tape.write(SR // 2, sine(110, SR))
+        return e
+
+    def test_length_and_determinism(self):
+        e = self.engine()
+        a = e.render_mix(0.0, 1.5)
+        self.assertEqual(a.shape, (int(1.5 * SR), 2))
+        self.assertFalse(e.rendering)
+        self.assertEqual(e.state, "stop")
+        self.assertLessEqual(np.abs(a).max(), 1.0)
+        b = self.engine().render_mix(0.0, 1.5)
+        np.testing.assert_array_equal(a, b)          # the same mixdown every time
+
+    def test_section(self):
+        a = self.engine().render_mix(0.25, 0.75)
+        self.assertEqual(len(a), SR // 2)
+
+    def test_cancel(self):
+        self.assertIsNone(self.engine().render_mix(0.0, 1.0, cancel=lambda: True))
+
+    def test_progress_reaches_the_end(self):
+        seen = []
+        self.engine().render_mix(0.0, 0.5, progress=seen.append)
+        self.assertAlmostEqual(seen[-1], 1.0)
+        self.assertEqual(seen, sorted(seen))
+
+    def test_master_insert_delay_is_cut(self):
+        e = quiet_engine()
+        x = np.zeros(SR, F32)
+        x[2000] = 1.0
+        e.tracks[0].tape.write(0, x)
+        e.tracks[0].pan = -1.0
+        e.master_fx[0] = fake_slot(FakeDelay(300))
+        e.auto_bypass = False
+        out = e.render_mix(0.0, 0.5)
+        self.assertEqual(int(np.argmax(out[:, 0])), 2000)
+
+
+class SessionStateTest(unittest.TestCase):
+    def test_reset(self):
+        e = quiet_engine()
+        e.tracks[0].tape.write(0, np.ones(10, F32))
+        e.bpm, e.loop, e.pos = 90.0, True, 1000.0
+        e.reset()
+        self.assertEqual(e.tracks[0].tape.length, 0)
+        self.assertEqual((e.bpm, e.loop, e.pos, e.dirty), (120.0, False, 0.0, False))
+        self.assertEqual(e.sat, Engine.TAPE_DEFAULTS["sat"])
+
+    def test_content_seconds(self):
+        e = quiet_engine()
+        e.tracks[4].tape.write(SR, np.ones(SR // 2, F32))
+        self.assertAlmostEqual(e.content_seconds(), 1.5)
+
+    def test_clear_track(self):
+        e = quiet_engine()
+        e.tracks[2].tape.write(0, np.ones(10, F32))
+        e.clear_track(2)
+        self.assertEqual(e.tracks[2].tape.length, 0)
+        self.assertTrue(e.dirty)
+
+    def test_all_fx(self):
+        e = quiet_engine()
+        a, b, c = (fake_slot(FakeDelay(1), n) for n in "abc")
+        e.tracks[1].fx[2], e.master_fx[0], e.tracks[3].pre[1] = a, b, c
+        self.assertEqual({s.name for s in e.all_fx()}, {"a", "b", "c"})
+
+
+if __name__ == "__main__":
+    unittest.main()

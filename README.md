@@ -8,6 +8,7 @@ age, damage), varispeed, four insert slots per track and on the master, and a 16
 - **App:** `dist\16Noni\16Noni.exe` (copy the whole `dist\16Noni` folder; Python is not needed).
 - **From source:** double-click `avvia.bat` (needs Python 3.10+).
 - **Rebuild the app:** `crea_exe.bat`.
+- **Run the tests:** `run_tests.bat` (or `python -m unittest discover -s tests -t .`).
 
 On first launch open **Audio → Audio settings** and pick **ASIO** with your interface
 for both input and output. Leave the buffer on *Auto* and set it in the driver's own
@@ -185,9 +186,27 @@ Right-click a channel number to import a WAV, export the track or erase it.
 - Session presets (File → Session presets): *Save current settings as preset* stores track
   names, inputs, faders, pans, mute/solo, inserts (with their settings), pre-record inserts,
   instruments, master, tape character and metronome, without any audio, in
-  `DocumentsNoni Presets` (`.16np`). Picking a preset applies it to the open session; the
+  `Documents\16Noni Presets` (`.16np`). Picking a preset applies it to the open session; the
   recorded audio and the locators stay. *Load settings from a file* also takes the settings
   of any `.16n` session. Your own preferences (accent colour, audio device, shortcuts…) are
   not part of presets: they are kept per user anyway.
 - Export mixdown: 24-bit stereo WAV with tape character and inserts (whole tape or A–B only).
 - Export stems: one 24-bit WAV per recorded track (raw audio, no inserts).
+
+## Code
+| File | What it does |
+|---|---|
+| `main.py` | The window: transport, channel strips, menus and dialogs |
+| `widgets.py`, `theme.py` | Flat widgets (button, knob, meter, fader, reels), colours and fonts |
+| `shortcuts.py` | Keyboard shortcuts and the user's key map |
+| `labels.py` | Times, levels and input names as shown on screen |
+| `mainthread.py` | Runs plug-in and audio-device work on the process main thread |
+| `engine.py` | Audio engine: transport, recording, mixer, inserts, mixdown |
+| `tapestore.py` | The tape: each track's audio, stored in chunks only where recorded |
+| `tape.py` | Tape character: wow and flutter, saturation, hiss, age, damage |
+| `session.py` | Session files (`.16n`) and presets (`.16np`) |
+| `latency.py` | Round-trip measurement through a loopback cable |
+| `fx.py`, `plugindb.py`, `vst3info.py` | Built-in effects, VST3 loading and the plug-in list |
+| `wavio.py`, `metronome.py`, `desktop.py`, `midi.py` | WAV files, click sounds, desktop audio, MIDI input |
+
+The `tests` folder holds the unit tests (Python's own `unittest`, nothing to install).

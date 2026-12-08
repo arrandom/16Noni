@@ -7,11 +7,9 @@ if len(sys.argv) > 3 and sys.argv[1] == "--scan-vst3":  # plug-in scan child pro
     with open(sys.argv[3], encoding="utf-8") as _f:
         vst3info.scan_worker(sys.argv[2], _json.load(_f))
 
-import concurrent.futures as cf
 import json
 import math
 import os
-import queue
 import sys
 import threading
 import time
@@ -28,7 +26,13 @@ import midi
 import plugindb
 import wavio
 import winutil
+import theme
 from engine import NUM_TRACKS, PRE_SLOTS, Engine, sd
+from labels import DESKTOP_OPTS, db_text, fmt_time, input_options
+from mainthread import MainThread
+from shortcuts import SHORTCUTS, Keymap, key_from_event, key_label
+from theme import ACCENTS, C, FONT, MONO, SYM, set_accent_colors
+from widgets import Btn, Fader, Knob, Meter, Reels, make_fader
 
 APP = "16Nøni"
 SESSION_EXT = ".16n"
@@ -37,426 +41,7 @@ ASSETS = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(_
 PRESET_EXT = ".16np"
 PRESET_DIR = os.environ.get("NONI_PRESETS") or os.path.join(os.path.expanduser("~"), "Documents", "16Noni Presets")
 
-# Keyboard shortcuts: (action, label, default keys). A key is a Tk keysym, optionally with
-# "Control-", "Alt-" or "Shift-" in front ("space", "0", "KP_0", "Control-s").
-SHORTCUTS = [
-    ("play", "Play / stop", ["space"]),
-    ("record", "Record", ["r", "KP_Multiply"]),
-    ("rtz", "Return to zero", ["0", "KP_0"]),
-    ("rew", "Rewind", ["Left"]),
-    ("ff", "Fast forward", ["Right"]),
-    ("loop", "Loop A–B on / off", ["l"]),
-    ("metro", "Click on / off", ["c"]),
-    ("tap", "Tap tempo", ["t"]),
-    ("set_a", "Set locator A", []),
-    ("set_b", "Set locator B", []),
-    ("goto_a", "Go to A", []),
-    ("goto_b", "Go to B", []),
-    ("eco", "ECO on / off", []),
-    ("mono", "MONO on / off", []),
-    ("undo", "Undo last take", ["Control-z"]),
-    ("new", "New session", ["Control-n"]),
-    ("open", "Open session", ["Control-o"]),
-    ("save", "Save session", ["Control-s"]),
-    ("export", "Export mixdown", ["Control-e"]),
-]
-KEY_NAMES = {"space": "Space", "Left": "←", "Right": "→", "Up": "↑", "Down": "↓", "Return": "Enter",
-             "KP_Enter": "Num Enter", "KP_Multiply": "Num *", "KP_Add": "Num +", "KP_Subtract": "Num −",
-             "KP_Divide": "Num /", "KP_Decimal": "Num .", "Prior": "Page Up", "Next": "Page Down",
-             "BackSpace": "Backspace", "Escape": "Esc"}
-# Windows reports numpad keys with the keysym of the character ("0", "asterisk"…): they are
-# told apart by their virtual-key code
-WIN_NUMPAD = {**{96 + i: f"KP_{i}" for i in range(10)}, 106: "KP_Multiply", 107: "KP_Add",
-              109: "KP_Subtract", 110: "KP_Decimal", 111: "KP_Divide"}
-KP_ALIASES = {"KP_Insert": "KP_0", "KP_End": "KP_1", "KP_Down": "KP_2", "KP_Next": "KP_3", "KP_Left": "KP_4",
-              "KP_Begin": "KP_5", "KP_Right": "KP_6", "KP_Home": "KP_7", "KP_Up": "KP_8", "KP_Prior": "KP_9",
-              "KP_Delete": "KP_Decimal"}  # numpad keys with Num Lock off (other systems)
-MODIFIER_KEYS = {"Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Caps_Lock", "Num_Lock",
-                 "Win_L", "Win_R", "Meta_L", "Meta_R", "App", "ISO_Level3_Shift"}
-
-
-def key_label(k):
-    parts = k.split("-")
-    mods, sym = parts[:-1], parts[-1]
-    if sym.startswith("KP_") and sym[3:].isdigit():
-        name = "Num " + sym[3:]
-    else:
-        name = KEY_NAMES.get(sym, sym.upper() if len(sym) == 1 else sym)
-    return "+".join([{"Control": "Ctrl"}.get(m, m) for m in mods] + [name])
-
-
-def key_from_event(ev):
-    """The shortcut string for a key press (None for a modifier key alone)."""
-    sym = ev.keysym
-    if sym in MODIFIER_KEYS or not sym:
-        return None
-    if sys.platform == "win32" and ev.keycode in WIN_NUMPAD:
-        sym = WIN_NUMPAD[ev.keycode]
-    sym = KP_ALIASES.get(sym, sym)
-    alt = 0x20000 if sys.platform == "win32" else 0x8
-    mods = [m for m, bit in (("Control", 0x4), ("Alt", alt), ("Shift", 0x1)) if ev.state & bit]
-    if len(sym) == 1 and sym.isalpha():
-        sym = sym.lower()
-    return "-".join(mods + [sym])
-
-C = dict(bg="#121213", panel="#1b1b1d", panel2="#28282b", line="#333336", text="#ebe9e6",
-         dim="#8e8c89", amber="#f2a63b", red="#e5483a", green="#7fca5e", yellow="#e8c547",
-         black="#0d0d0e", blue="#5eaad6", tape="#4a3322", slot="#3a3226", cap="#3d3d41")
-ACCENTS = [("Amber", "#f2a63b"), ("Red", "#e8553f"), ("Lime", "#a6d84a"), ("Green", "#4fc27a"),
-           ("Teal", "#3cc6b8"), ("Blue", "#4f9fe8"), ("Violet", "#a07cf0"), ("Pink", "#ec6fae"),
-           ("Gold", "#e3c44a"), ("Silver", "#c9cdd2")]
-
-
-def _mix(c1, c2, k):
-    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
-    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
-    return "#" + "".join(f"{int(round(x * k + y * (1 - k))):02x}" for x, y in zip(a, b))
-
-
-def set_accent_colors(col):
-    C["amber"] = col
-    C["slot"] = _mix(col, C["panel"], 0.12)   # filled insert slot: a dark tint of the accent
-
-
-FONT = "Segoe UI" if sys.platform == "win32" else "Helvetica"
-MONO = "Consolas" if sys.platform == "win32" else "Courier"
-SYM = "Segoe UI Symbol" if sys.platform == "win32" else FONT
-UI = 1.0  # scale factor for high-DPI screens (set at start-up)
 ENTRY_TYPES = (tk.Entry, tk.Spinbox)
-
-
-def fmt_time(sec):
-    sign = "-" if sec < 0 else ""
-    sec = abs(sec)
-    m = int(sec // 60)
-    return f"{sign}{m:02d}:{sec - m * 60:05.2f}"
-
-
-def db_text(db):
-    return "-∞" if db <= -60 else f"{db:+.1f}"
-
-
-DESKTOP_OPTS = [("Desktop", (0, 1))]  # recorded in stereo
-
-
-def input_options(nin):
-    """Inputs a track can record from: each single input plus adjacent pairs (In 1+2, In 3+4…)."""
-    opts = [(f"In {i + 1}", (i,)) for i in range(nin)]
-    opts += [(f"In {i + 1}+{i + 2}", (i, i + 1)) for i in range(0, nin - 1, 2)]
-    return opts
-
-
-# ====================================================== main-thread executor
-class MainThread:
-    """VST3 hosting must happen on the process main thread, so the UI runs on a
-    second thread and sends plug-in work (loading, editor windows) and audio
-    device work here."""
-
-    def __init__(self):
-        self.q = queue.Queue()
-        self.editor_ev = None
-        self.editor_slot = None
-        self.ident = threading.main_thread().ident
-        self.native_id = threading.main_thread().native_id
-
-    def submit(self, fn):
-        fut = cf.Future()
-        if threading.get_ident() == self.ident:  # already on the main thread (no UI thread)
-            try:
-                fut.set_result(fn())
-            except Exception as e:
-                fut.set_exception(e)
-        else:
-            self.q.put((fn, fut))
-        return fut
-
-    def close_editor(self):
-        if self.editor_ev is not None:
-            self.editor_ev.set()
-            self.editor_ev = None
-            self.editor_slot = None
-
-    def call(self, fn):
-        """Run fn on the main thread and wait (closes an open plug-in window first)."""
-        self.close_editor()
-        return self.submit(fn).result()
-
-    def run(self):
-        while True:
-            job = self.q.get()
-            if job is None:
-                return
-            fn, fut = job
-            try:
-                fut.set_result(fn())
-            except Exception as e:
-                fut.set_exception(e)
-
-
-# ============================================================== widgets
-class Btn(tk.Label):
-    """Flat button: a slightly lighter fill under the mouse, the accent (or its own colour)
-    when on. (tk.Button ignores colours on Windows.)"""
-
-    def __init__(self, master, text, command=None, on_color=None, font=None, width=None,
-                 padx=8, pady=3, bg=None):
-        self.off_bg = bg or C["panel2"]
-        self.on_color = on_color or C["amber"]
-        super().__init__(master, text=text, bg=self.off_bg, fg=C["text"], font=font or (FONT, 9, "bold"),
-                         padx=padx, pady=pady + 1, cursor="hand2", relief="flat", bd=0, width=width)
-        self.command = command
-        self.on = False
-        self.hover = False
-        self.pressed = False
-        self.bind("<Button-1>", self._click)
-        self.bind("<ButtonRelease-1>", lambda e: self._state(pressed=False))
-        self.bind("<Enter>", lambda e: self._state(hover=True))
-        self.bind("<Leave>", lambda e: self._state(hover=False, pressed=False))
-
-    def _state(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
-        self.paint()
-
-    def paint(self):
-        base = self.on_color if self.on else self.off_bg
-        lift = 0.22 if self.pressed else (0.10 if self.hover else 0.0)
-        bg = _mix("#ffffff", base, lift) if lift else base
-        self.configure(bg=bg, fg=C["black"] if self.on else C["text"])
-
-    def _click(self, _e):
-        self._state(pressed=True)
-        if self.command:
-            self.command()
-
-    def set_on(self, on):
-        if on == self.on:
-            return
-        self.on = on
-        self.paint()
-
-
-class Knob(tk.Canvas):
-    def __init__(self, master, label, vmin, vmax, value, default=None, fmt=None, command=None,
-                 size=46, bipolar=False, bg=None):
-        self.size = size = int(size * UI)
-        self.w = w = int(max(size + 18 * UI, (70 if label and len(label) > 4 else 0) * UI))
-        super().__init__(master, width=w, height=size + int((30 if label else 16) * UI), bg=bg or C["panel"],
-                         highlightthickness=0, cursor="sb_v_double_arrow")
-        self.label, self.vmin, self.vmax = label, vmin, vmax
-        self.value = value
-        self.default = value if default is None else default
-        self.fmt = fmt or (lambda v: f"{v:.2f}")
-        self.command = command
-        self.bipolar = bipolar
-        self.bind("<ButtonPress-1>", self._press)
-        self.bind("<B1-Motion>", self._drag)
-        self.bind("<Double-Button-1>", lambda e: self.set(self.default, True))
-        self.bind("<MouseWheel>", self._wheel)
-        self.bind("<Button-4>", lambda e: self._step(1))
-        self.bind("<Button-5>", lambda e: self._step(-1))
-        self._draw()
-
-    def _frac(self):
-        return (self.value - self.vmin) / (self.vmax - self.vmin)
-
-    def _press(self, e):
-        self._y0, self._v0 = e.y, self.value
-
-    def _drag(self, e):
-        fine = 0.2 if (e.state & 0x0001) else 1.0  # Shift = fine adjust
-        dv = (self._y0 - e.y) / (160.0 * UI) * (self.vmax - self.vmin) * fine
-        self.set(self._v0 + dv, True)
-
-    def _wheel(self, e):
-        self._step(1 if e.delta > 0 else -1)
-
-    def _step(self, d):
-        self.set(self.value + d * (self.vmax - self.vmin) / 50.0, True)
-
-    def set(self, v, notify=False):
-        v = min(self.vmax, max(self.vmin, v))
-        if self.bipolar and abs(v - self.default) < (self.vmax - self.vmin) * 0.01:
-            v = self.default
-        self.value = v
-        self._draw()
-        if notify and self.command:
-            self.command(v)
-
-    def _draw(self):
-        self.delete("all")
-        s = self.size
-        cx, cy, r = self.w / 2, s / 2 + 3 * UI, s / 2 - 3 * UI
-        lw = max(2, int(2.5 * UI))
-        self.create_arc(cx - r, cy - r, cx + r, cy + r, start=-45, extent=270, style="arc",
-                        outline=C["line"], width=lw)
-        f = self._frac()
-        if self.bipolar:
-            self.create_arc(cx - r, cy - r, cx + r, cy + r, start=90, extent=-(f - 0.5) * 270,
-                            style="arc", outline=C["amber"], width=lw)
-        else:
-            self.create_arc(cx - r, cy - r, cx + r, cy + r, start=225, extent=-f * 270,
-                            style="arc", outline=C["amber"], width=lw)
-        rb = r - 6 * UI
-        self.create_oval(cx - rb, cy - rb, cx + rb, cy + rb, fill=C["cap"], outline="")
-        ang = math.radians(225 - f * 270)
-        self.create_line(cx + math.cos(ang) * rb * 0.25, cy - math.sin(ang) * rb * 0.25,
-                         cx + math.cos(ang) * rb * 0.9, cy - math.sin(ang) * rb * 0.9,
-                         fill=C["text"], width=2, capstyle="round")
-        y = s + 2 * UI
-        if self.label:
-            self.create_text(cx, y + 6 * UI, text=self.label, fill=C["dim"], font=(FONT, 7, "bold"))
-            y += 12 * UI
-        self.create_text(cx, y + 6 * UI, text=self.fmt(self.value), fill=C["text"], font=(FONT, 7))
-
-
-class Meter(tk.Canvas):
-    def __init__(self, master, height=150, width=8, bg=C["black"]):
-        width = int(width * UI)
-        super().__init__(master, width=width, height=height, bg=bg, highlightthickness=0)
-        self.h, self.w = height, width
-        self.val = 0.0
-        self.hold = 0.0
-        self.hold_t = 0.0
-        self._last = None
-        self._ticks()
-        self.rg = self.create_rectangle(0, height, width, height, fill=C["green"], width=0)
-        self.ry = self.create_rectangle(0, 0, 0, 0, fill=C["yellow"], width=0)
-        self.rr = self.create_rectangle(0, 0, 0, 0, fill=C["red"], width=0)
-        self.pk = self.create_line(0, -5, width, -5, fill=C["text"])
-
-    def _ticks(self):
-        self.delete("tick")
-        for db in (-6, -12, -24, -36, -48):
-            y = self._y(db)
-            self.create_line(0, y, self.w, y, fill=_mix(C["line"], C["black"], 0.6), tags="tick")
-        self.tag_lower("tick")
-
-    def resize(self, h, w=None):
-        w = self.w if w is None else int(w)
-        if h != self.h or w != self.w:
-            self.h, self.w = h, w
-            self.configure(height=h, width=w)
-            self._ticks()
-            self._last = None  # redraw at the new size
-
-    def _y(self, db):
-        frac = min(1.0, max(0.0, (db + 60.0) / 60.0))
-        return self.h * (1.0 - frac)
-
-    def set(self, pk):
-        self.val = max(pk, self.val * 0.80)
-        db = 20 * math.log10(self.val) if self.val > 1e-6 else -120
-        yl, y12, y3 = self._y(db), self._y(-12), self._y(-3)
-        w = self.w
-        now = time.monotonic()
-        if pk >= self.hold or now - self.hold_t > 1.5:
-            self.hold, self.hold_t = pk, now
-        hdb = 20 * math.log10(self.hold) if self.hold > 1e-6 else -120
-        hy = self._y(hdb)
-        state = (int(yl), int(hy), self.hold >= 0.999, self.h)
-        if state == self._last:  # nothing visible changed: skip the redraw
-            return
-        self._last = state
-        self.coords(self.rg, 0, max(yl, y12), w, self.h)
-        self.coords(self.ry, *((0, max(yl, y3), w, y12) if yl < y12 else (0, 0, 0, 0)))
-        self.coords(self.rr, *((0, yl, w, y3) if yl < y3 else (0, 0, 0, 0)))
-        self.coords(self.pk, 0, hy, w, hy)
-        self.itemconfigure(self.pk, fill=C["red"] if self.hold >= 0.999 else C["text"])
-
-
-class Fader(tk.Canvas):
-    """Flat vertical fader, +6 to -60 dB in 0.5 dB steps: a thin slot and a cap that turns
-    to the accent colour under the mouse. Drag (Shift = fine), click the slot to jump,
-    mouse wheel, double-click = 0 dB. command(value) runs whenever the value changes."""
-    HI, LO = 6.0, -60.0
-
-    def __init__(self, master, command, length=150):
-        self.th = int(16 * UI)
-        self.cap_h = int(30 * UI)
-        self.length = int(length)
-        self.command = command
-        self.value = 0.0
-        self.hover = self.dragging = False
-        super().__init__(master, width=self.th, height=self.length, bg=master.cget("bg"),
-                         highlightthickness=0, cursor="hand2")
-        self.bind("<Enter>", lambda e: self._look(hover=True))
-        self.bind("<Leave>", lambda e: self._look(hover=False))
-        self.bind("<ButtonPress-1>", self._press)
-        self.bind("<B1-Motion>", self._drag)
-        self.bind("<ButtonRelease-1>", lambda e: self._look(dragging=False))
-        self.bind("<Double-Button-1>", lambda e: (self.set(0.0), "break")[1])
-        self.bind("<MouseWheel>", lambda e: self.set(self.value + (0.5 if e.delta > 0 else -0.5)))
-        self._draw()
-
-    # Tk-like options: length (travel) and width (thickness)
-    def configure(self, cnf=None, **kw):
-        redraw = False
-        if "length" in kw:
-            self.length = int(kw.pop("length"))
-            kw["height"] = self.length
-            redraw = True
-        if "width" in kw:
-            self.th = int(kw["width"])
-            redraw = True
-        r = super().configure(cnf, **kw) if (cnf or kw) else None
-        if redraw:
-            self._draw()
-        return r
-
-    config = configure
-
-    def _travel(self):
-        return max(1, self.length - self.cap_h)
-
-    def _cap_y(self):
-        return (self.HI - self.value) / (self.HI - self.LO) * self._travel()
-
-    def _look(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
-        self._draw()
-
-    def _press(self, e):
-        y = self._cap_y()
-        if not (y <= e.y <= y + self.cap_h):  # on the slot: the cap jumps there
-            self.set(self.HI - (e.y - self.cap_h / 2) / self._travel() * (self.HI - self.LO))
-        self._y0, self._v0 = e.y, self.value
-        self._look(dragging=True)
-
-    def _drag(self, e):
-        fine = 0.25 if (e.state & 0x0001) else 1.0
-        self.set(self._v0 + (self._y0 - e.y) / self._travel() * (self.HI - self.LO) * fine)
-
-    def set(self, v):
-        v = min(self.HI, max(self.LO, round(float(v) * 2) / 2))
-        if v == self.value and getattr(self, "_drawn", False):
-            return
-        self.value = v
-        self._draw()
-        if self.command:
-            self.command(v)
-
-    def get(self):
-        return self.value
-
-    def _draw(self):
-        self._drawn = True
-        self.delete("all")
-        w, L, ch = self.th, self.length, self.cap_h
-        sw = max(3, int(4 * UI))
-        self.create_rectangle(w / 2 - sw / 2, ch / 2, w / 2 + sw / 2, L - ch / 2, fill=C["black"], width=0)
-        y0 = (self.HI - 0.0) / (self.HI - self.LO) * self._travel() + ch / 2  # 0 dB mark
-        self.create_line(w * 0.15, y0, w * 0.85, y0, fill=C["line"])
-        y = self._cap_y()
-        hot = self.hover or self.dragging
-        self.create_rectangle(0, y, w, y + ch, fill=C["amber"] if hot else C["cap"], width=0)
-        self.create_line(w * 0.2, y + ch / 2, w * 0.8, y + ch / 2,
-                         fill=C["black"] if hot else C["text"], width=max(1, int(2 * UI)))
-
-
-def make_fader(master, command, length=150):
-    return Fader(master, command, length)
 
 
 class FxSlotButton(tk.Label):
@@ -487,7 +72,7 @@ class FxSlotButton(tk.Label):
     def _motion(self, e):
         if self.slot is None or self._start is None:
             return
-        if not self._dragging and abs(e.y_root - self._start[1]) + abs(e.x_root - self._start[0]) > 6 * UI:
+        if not self._dragging and abs(e.y_root - self._start[1]) + abs(e.x_root - self._start[0]) > 6 * theme.UI:
             self._dragging = True
             self.configure(cursor="fleur")
         if self._dragging:
@@ -567,67 +152,6 @@ class InstSlotButton(FxSlotButton):
         else:
             self.configure(text="♪ " + s.short, bg=C["slot"] if not s.bypass else C["black"],
                            fg=C["blue"] if not s.bypass else C["dim"])
-
-
-# ============================================================== reels
-class Reels(tk.Canvas):
-    W, H = 420, 178
-
-    def __init__(self, master):
-        super().__init__(master, width=int(self.W * UI), height=int(self.H * UI), bg=C["panel"],
-                         highlightthickness=0)
-        self.a_left = 0.0
-        self.a_right = 0.7
-        self.last_pos = 0.0
-
-    def draw(self, pos_s, reel_s, recording, playing):
-        key = (round(pos_s, 3), recording, playing)
-        if key == getattr(self, "_key", None):  # tape not moving: nothing to redraw
-            return
-        self._key = key
-        d = pos_s - self.last_pos
-        self.last_pos = pos_s
-        frac = min(1.0, max(0.0, pos_s / max(reel_s, 1.0)))
-        r_hub, r_full = 24.0, 70.0
-        rl = math.sqrt(r_hub ** 2 + (r_full ** 2 - r_hub ** 2) * (1 - frac))
-        rr = math.sqrt(r_hub ** 2 + (r_full ** 2 - r_hub ** 2) * frac)
-        k = 2 * math.pi * 40
-        cap = 0.55
-        self.a_left -= max(-cap, min(cap, d * k / rl))
-        self.a_right -= max(-cap, min(cap, d * k / rr))
-
-        self.delete("all")
-        cy = 80
-        lc, rc = 98, self.W - 98
-        R = 76
-        hx, hy = self.W / 2, 156
-        self.create_line(lc - rl * 0.2, cy + rl, 150, 158, hx - 56, hy + 4, hx + 56, hy + 4,
-                         self.W - 150, 158, rc + rr * 0.2, cy + rr, fill=C["tape"], width=3)
-        for gx in (150, self.W - 150):
-            self.create_oval(gx - 7, 151, gx + 7, 165, fill="#8b9095", outline="#5d6166")
-        for i, (lab, col) in enumerate((("ERASE", "#6f747a"), ("REC", C["red"] if recording else "#6f747a"),
-                                          ("PLAY", C["green"] if playing else "#6f747a"))):
-            x = hx - 52 + i * 34
-            self.create_rectangle(x, hy - 10, x + 20, hy + 4, fill="#2b2f33", outline=col, width=2)
-            self.create_text(x + 10, hy + 13, text=lab, fill=C["dim"], font=(FONT, 6, "bold"))
-        for cx, rp, ang in ((lc, rl, self.a_left), (rc, rr, self.a_right)):
-            self.create_oval(cx - R, cy - R, cx + R, cy + R, fill="#1b1917", outline="#7e848a", width=3)
-            self.create_oval(cx - rp, cy - rp, cx + rp, cy + rp, fill=C["tape"], outline="#2c1e14")
-            for j in range(3):
-                a = ang + j * 2 * math.pi / 3
-                for off in (-0.33, 0.33):
-                    self.create_line(cx, cy, cx + math.cos(a + off) * (R - 6), cy + math.sin(a + off) * (R - 6),
-                                     fill="#a9afb5", width=2)
-                self.create_arc(cx - R + 6, cy - R + 6, cx + R - 6, cy + R - 6,
-                                start=-math.degrees(a) - 19, extent=38, style="arc", outline="#a9afb5", width=2)
-            self.create_oval(cx - 20, cy - 20, cx + 20, cy + 20, fill="#c8ccd0", outline="#80868c", width=2)
-            for j in range(3):
-                a = ang + j * 2 * math.pi / 3 + math.pi / 3
-                self.create_line(cx + math.cos(a) * 6, cy + math.sin(a) * 6,
-                                 cx + math.cos(a) * 17, cy + math.sin(a) * 17, fill="#6b7177", width=3)
-            self.create_oval(cx - 5, cy - 5, cx + 5, cy + 5, fill="#3a3f44", outline="")
-        if UI != 1.0:
-            self.scale("all", 0, 0, UI, UI)
 
 
 # ============================================================== channel strip
@@ -847,8 +371,8 @@ class PluginBrowser:
         win.title(f"{btn.owner} – VST3 instrument (MIDI)" if self.inst
                   else f"{btn.owner} – insert {btn.i + 1}: plug-in")
         win.transient(app.root)
-        win.geometry(f"{int(520 * UI)}x{int(640 * UI)}")
-        win.minsize(int(380 * UI), int(360 * UI))
+        win.geometry(f"{int(520 * theme.UI)}x{int(640 * theme.UI)}")
+        win.minsize(int(380 * theme.UI), int(360 * theme.UI))
         win.protocol("WM_DELETE_WINDOW", self.close)
 
         top = tk.Frame(win, bg=C["panel"])
@@ -872,8 +396,8 @@ class PluginBrowser:
         mid = tk.Frame(win, bg=C["panel"])
         mid.pack(fill="both", expand=True, padx=10)
         self.tree = ttk.Treeview(mid, columns=("info",), style="N.Treeview", selectmode="browse")
-        self.tree.column("#0", width=int(300 * UI), stretch=True)
-        self.tree.column("info", width=int(160 * UI), stretch=False)
+        self.tree.column("#0", width=int(300 * theme.UI), stretch=True)
+        self.tree.column("info", width=int(160 * theme.UI), stretch=False)
         self.tree.tag_configure("folder", foreground=C["amber"], font=(FONT, 9, "bold"))
         self.tree.tag_configure("hidden", foreground=C["dim"])
         sb = ttk.Scrollbar(mid, orient="vertical", command=self.tree.yview)
@@ -1251,11 +775,7 @@ class App:
         self._taps = []
         self._eco_plugins = False
         self._eco_check = None
-        global UI
-        try:
-            UI = max(1.0, float(root.tk.call("tk", "scaling")) / (96 / 72))
-        except Exception:
-            UI = 1.0
+        theme.UI = theme.screen_scale(root)
         root.title(APP)
         root.configure(bg=C["bg"])
         self._style()
@@ -1353,7 +873,7 @@ class App:
         st.theme_use("clam")
         st.configure("N.TCombobox", fieldbackground=C["black"], background=C["black"], foreground=C["text"],
                      arrowcolor=C["dim"], bordercolor=C["black"], lightcolor=C["black"], darkcolor=C["black"],
-                     relief="flat", borderwidth=0, arrowsize=int(11 * UI), padding=(4, 1))
+                     relief="flat", borderwidth=0, arrowsize=int(11 * theme.UI), padding=(4, 1))
         st.map("N.TCombobox", fieldbackground=[("readonly", C["black"])], foreground=[("readonly", C["text"])],
                selectbackground=[("readonly", C["black"])], selectforeground=[("readonly", C["text"])],
                background=[("active", C["panel2"])], arrowcolor=[("active", C["text"])],
@@ -1368,15 +888,14 @@ class App:
         self.root.option_add("*TCombobox*Listbox.selectForeground", C["black"])
         st.configure("N.Horizontal.TProgressbar", background=C["amber"], troughcolor=C["black"])
         st.configure("N.Treeview", background=C["black"], fieldbackground=C["black"], foreground=C["text"],
-                     rowheight=int(21 * UI), borderwidth=0, font=(FONT, 9))
+                     rowheight=int(21 * theme.UI), borderwidth=0, font=(FONT, 9))
         st.map("N.Treeview", background=[("selected", C["amber"])], foreground=[("selected", C["black"])])
         st.configure("N.Treeview.Heading", background=C["panel2"], foreground=C["dim"], relief="flat",
                      font=(FONT, 8, "bold"))
         st.map("N.Treeview.Heading", background=[("active", C["panel2"])])
 
     def _hint(self, action):
-        keys = self.shortcuts.get(action) or []
-        return key_label(keys[0]) if keys else ""
+        return self.keymap.hint(action)
 
     def _menu(self):
         m = tk.Menu(self.root)
@@ -1584,7 +1103,7 @@ class App:
             self.strips.append(s)
         inner.grid_rowconfigure(0, weight=1)
         ms = tk.Frame(inner, bg=C["panel"])
-        inner.grid_columnconfigure(NUM_TRACKS, minsize=int(7 * UI))  # gap before the master
+        inner.grid_columnconfigure(NUM_TRACKS, minsize=int(7 * theme.UI))  # gap before the master
         ms.grid(row=0, column=NUM_TRACKS + 1, sticky="nsew", padx=1)
         inner.grid_columnconfigure(NUM_TRACKS + 1, weight=1, uniform="strip")  # as wide as a track
         self.master_strip = ms
@@ -1620,7 +1139,7 @@ class App:
         sb.pack(fill="x", side="bottom", before=mix)
         self.perf = tk.Frame(sb, bg=C["black"])
         tk.Label(self.perf, text="CPU", bg=C["black"], fg=C["dim"], font=(FONT, 7, "bold")).pack(side="left", padx=(10, 4))
-        self.perf_w, self.perf_h = int(110 * UI), int(8 * UI)
+        self.perf_w, self.perf_h = int(110 * theme.UI), int(8 * theme.UI)
         self.perf_cv = tk.Canvas(self.perf, width=self.perf_w, height=self.perf_h, bg=C["panel2"],
                                  highlightthickness=0)
         self.perf_cv.pack(side="left")
@@ -1643,7 +1162,7 @@ class App:
     def _on_mix_resize(self, ev):
         # The strips share the window's width, up to STRIP_MAX each: past that, the mixer
         # stays centred. This is cheap, so it follows the window at once.
-        most = (NUM_TRACKS + 1) * (int(self.STRIP_MAX * UI) + 2) + int(7 * UI)
+        most = (NUM_TRACKS + 1) * (int(self.STRIP_MAX * theme.UI) + 2) + int(7 * theme.UI)
         pad = max(0, (ev.width - most) // 2)
         if pad != getattr(self, "_mix_pad", 0):
             self._mix_pad = pad
@@ -1668,7 +1187,7 @@ class App:
         self._fit_job = None
         self._fit_widths()
         fixed = self.strips[0].winfo_reqheight() - self.fader_len
-        new = int(max(110 * UI, min(520 * UI, height - fixed - 8)))
+        new = int(max(110 * theme.UI, min(520 * theme.UI, height - fixed - 8)))
         if abs(new - self.fader_len) < 6 and not force:
             self._align_master()
             return
@@ -1688,8 +1207,8 @@ class App:
             w = self.strips[0].winfo_width()
         except tk.TclError:
             return
-        k = max(0.0, min(1.0, (w / UI - 62) / (self.STRIP_MAX - 62)))  # 0 = narrowest, 1 = widest
-        fw, mw = int((16 + 8 * k) * UI), int((8 + 4 * k) * UI)
+        k = max(0.0, min(1.0, (w / theme.UI - 62) / (self.STRIP_MAX - 62)))  # 0 = narrowest, 1 = widest
+        fw, mw = int((16 + 8 * k) * theme.UI), int((8 + 4 * k) * theme.UI)
         if (fw, mw) == getattr(self, "_fit_w", None):
             return
         self._fit_w = (fw, mw)
@@ -1701,16 +1220,12 @@ class App:
             m.resize(m.h, mw)
 
     @property
-    def shortcuts(self):
-        """{action: [keys]}: the defaults, with the user's own choices (saved in the config)."""
-        sc = getattr(self, "_shortcuts", None)
-        if sc is None:
-            sc = {a: list(keys) for a, _l, keys in SHORTCUTS}
-            for a, keys in (self.cfg.get("shortcuts") or {}).items():
-                if a in sc and isinstance(keys, list):
-                    sc[a] = [k for k in keys if isinstance(k, str)][:2]
-            self._shortcuts = sc
-        return sc
+    def keymap(self):
+        """The shortcuts: defaults with the user's own choices (saved in the config)."""
+        km = getattr(self, "_keymap", None)
+        if km is None:
+            km = self._keymap = Keymap(self.cfg.get("shortcuts"))
+        return km
 
     def _actions(self):
         return {"play": self.toggle_play, "record": self.record, "rtz": self.rtz,
@@ -1725,7 +1240,6 @@ class App:
     def _keys(self):
         """One handler for every key press: the key is named exactly as the shortcuts dialog
         records it, then looked up."""
-        self._keymap = {k: a for a, keys in self.shortcuts.items() for k in keys}
         if not getattr(self, "_keys_bound", False):
             self.root.bind("<KeyPress>", self._on_key)
             self.root.bind_all("<Button-1>", self._unfocus, add="+")
@@ -1735,10 +1249,7 @@ class App:
         k = key_from_event(ev)
         if k is None:
             return None
-        action = self._keymap.get(k)
-        if action is None and k.startswith("Shift-"):  # R with Shift (or Caps Lock) is still R
-            k = k[len("Shift-"):]
-            action = self._keymap.get(k)
+        action, k = self.keymap.action_for(k)
         if action is None:
             return None
         # plain keys don't fire while typing in a text field; Ctrl/Alt ones always do
@@ -1750,9 +1261,8 @@ class App:
         return "break"
 
     def _shortcuts_changed(self):
-        self.cfg["shortcuts"] = {a: list(k) for a, k in self.shortcuts.items()}
+        self.cfg["shortcuts"] = self.keymap.to_config()
         self._save_cfg()
-        self._keys()
         self._menu()  # menu accelerators
 
     def shortcuts_dialog(self):
@@ -1773,7 +1283,7 @@ class App:
 
         def paint():
             for (a, c), b in btns.items():
-                keys = self.shortcuts.get(a, [])
+                keys = self.keymap.get(a)
                 b.configure(text=key_label(keys[c]) if c < len(keys) else "—")
 
         def start(a, c):
@@ -1784,9 +1294,7 @@ class App:
             win.focus_force()
 
         def clear(a, c):
-            keys = self.shortcuts.get(a, [])
-            if c < len(keys):
-                keys.pop(c)
+            if self.keymap.clear(a, c):
                 self._shortcuts_changed()
             capturing[0] = None
             paint()
@@ -1802,17 +1310,9 @@ class App:
             if k == "Escape":
                 paint()
                 return "break"
-            labels = {x: lab for x, lab, _d in SHORTCUTS}
-            for other, ks in self.shortcuts.items():
-                if k in ks and other != a:
-                    ks.remove(k)
-                    note.configure(text=f"{key_label(k)} was on “{labels[other]}”: moved here.")
-            keys = list(self.shortcuts.get(a, []))
-            if c < len(keys):
-                keys[c] = k  # replaces the key in that column
-            else:
-                keys.append(k)
-            self.shortcuts[a] = list(dict.fromkeys(keys))[:2]
+            taken = self.keymap.assign(a, c, k)
+            if taken:
+                note.configure(text=f"{key_label(k)} was on “{Keymap.LABELS[taken]}”: moved here.")
             self._shortcuts_changed()
             paint()
             return "break"
@@ -1831,7 +1331,7 @@ class App:
         bf.grid(row=n + 1, column=0, columnspan=3, pady=10)
 
         def reset():
-            self._shortcuts = {a: list(keys) for a, _l, keys in SHORTCUTS}
+            self.keymap.reset()
             self._shortcuts_changed()
             note.configure(text="Default shortcuts restored.")
             paint()
@@ -2609,7 +2109,7 @@ class App:
         win.transient(self.root)
         win.resizable(False, False)
         tk.Label(win, text="Bouncing the mix (with tape character and inserts)…", bg=C["panel"], fg=C["text"]).pack(padx=20, pady=(16, 6))
-        bar = ttk.Progressbar(win, length=int(320 * UI), maximum=1.0, style="N.Horizontal.TProgressbar")
+        bar = ttk.Progressbar(win, length=int(320 * theme.UI), maximum=1.0, style="N.Horizontal.TProgressbar")
         bar.pack(padx=20, pady=(0, 16))
         st = {"p": 0.0, "done": False, "err": None, "cancel": False}
         win.protocol("WM_DELETE_WINDOW", lambda: st.update(cancel=True))
@@ -3029,8 +2529,8 @@ class App:
         Btn(bf, "Close", win.destroy).pack(side="left", padx=4)
 
     def help(self):
-        keys = "".join(f"  {' / '.join(key_label(k) for k in self.shortcuts[a])}  {lab}\n"
-                       for a, lab, _d in SHORTCUTS if self.shortcuts.get(a))
+        keys = "".join(f"  {' / '.join(key_label(k) for k in self.keymap.get(a))}  {lab}\n"
+                       for a, lab, _d in SHORTCUTS if self.keymap.get(a))
         messagebox.showinfo(APP, (
             "SHORTCUTS (Options → Keyboard shortcuts to change them)\n" + keys + "\n"
             "  Record while playing: punch in / punch out. Rewind / fast forward: press again to stop.\n\n"
