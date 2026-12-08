@@ -125,7 +125,7 @@ Options → Accent colour changes the accent (amber by default) everywhere, with
 custom colour.
 
 **Icon:** the logo is in `assets\logo.png`. To use another one, run
-`python make_icon.py path	o\logo.png` (needs Pillow) and rebuild with `crea_exe.bat`.
+`python make_icon.py path\to\logo.png` (needs Pillow) and rebuild with `crea_exe.bat`.
 The channel strips and the master (as wide as a track) share the window's width (faders and
 meters get a little thicker as they widen), up to a maximum: on very large screens the mixer
 stays centred instead of stretching.
