@@ -119,8 +119,13 @@ The **MONO** button sums the master to mono, to check how the mix holds up on on
 It also applies to the mixdown export while it is on, and is saved with the session.
 
 ## Look
+A flat dark interface: buttons light up softly under the mouse, faders and knobs turn to the
+accent colour while you use them, and the title bar and menus are dark too.
 Options → Accent colour changes the accent (amber by default) everywhere, with presets or any
 custom colour.
+
+**Icon:** the logo is in `assets\logo.png`. To use another one, run
+`python make_icon.py path	o\logo.png` (needs Pillow) and rebuild with `crea_exe.bat`.
 The channel strips and the master (as wide as a track) share the window's width (faders and
 meters get a little thicker as they widen), up to a maximum: on very large screens the mixer
 stays centred instead of stretching.
