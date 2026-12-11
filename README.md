@@ -33,7 +33,7 @@ control panel. Playback uses the interface's outputs 1–2.
 2. Press the channel's **● REC** to arm it.
 3. Press **●** in the transport (or `R`): the tape rolls and records on the armed tracks.
    While playing, `R` punches in and out. Recording replaces what was on the tape;
-   `Ctrl+Z` undoes only the last take.
+   **UNDO TAKE** (next to the tape character knobs) undoes only the last take.
 
 Monitor **Auto**: you hear the input while stopped or recording, and the tape while playing.
 
@@ -186,11 +186,10 @@ pick a larger buffer in Audio → Audio settings or use ECO while recording.
 | 0 / Num 0 | Return to zero |
 | L / C | Loop A–B / click |
 | T | Tap tempo |
-| Ctrl+Z | Undo last take |
 | Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+E | New / open / save / export mixdown |
 
 Options → Keyboard shortcuts changes them (two keys per action, with Ctrl, Alt or Shift if
-you like; locators, ECO and MONO can get one too). Your choices are remembered, like the
+you like; locators, ECO, MONO and Undo last take can get one too). Your choices are remembered, like the
 accent colour; *Reset to defaults* brings these back.
 
 Knobs: drag up/down (Shift = fine), mouse wheel, double-click = default.
