@@ -31,6 +31,8 @@ import theme
 import dialogs
 from engine import NUM_TRACKS, PRE_SLOTS, Engine, sd
 from labels import APP, DESKTOP_OPTS, db_text, fmt_time, input_options
+import layout as layoutmod
+from layout import PanelLayout
 from mainthread import MainThread
 from plugin_browser import PluginBrowser
 from shortcuts import Keymap, key_from_event
@@ -393,11 +395,9 @@ class App:
         self._start_audio()
         self.start_midi()
         root.after(4000, self.start_plugin_scan)
-        root.update_idletasks()
+        self._update_minsize()
         sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        mw = min(root.winfo_reqwidth(), sw - 40)
-        mh = min(root.winfo_reqheight(), sh - 80)
-        root.minsize(mw, mh)
+        mw, mh = root.minsize()
         # The window size belongs to the user: give it an explicit geometry and stop it
         # from following the content's requested size (which would make the faders and
         # the window chase each other when the window is not maximised).
@@ -524,6 +524,21 @@ class App:
         ed = tk.Menu(m, tearoff=0)
         ed.add_command(label="Undo last take", command=self.undo, accelerator=self._hint("undo"))
         m.add_cascade(label="Edit", menu=ed)
+        v = tk.Menu(m, tearoff=0)
+        choice, reels = self._layout_choice()
+        self.layout_var = tk.StringVar(value=choice)
+        for value, label in (("classic", "Panels above the mixer"), ("left", "Panels on the left of the mixer"),
+                             ("right", "Panels on the right of the mixer")):
+            v.add_radiobutton(label=label, value=value, variable=self.layout_var,
+                              command=lambda: self.set_layout(self.layout_var.get()))
+        v.add_separator()
+        self.reels_var = tk.BooleanVar(value=reels)
+        v.add_checkbutton(label="Tape animation (reels)", variable=self.reels_var,
+                          command=lambda: self.set_reels(self.reels_var.get()))
+        v.add_separator()
+        v.add_command(label="Drag a panel by an empty spot to move it; drag the edge beside the "
+                            "mixer to resize the column", state="disabled")
+        m.add_cascade(label="View", menu=v)
         a = tk.Menu(m, tearoff=0)
         a.add_command(label="Audio settings…", command=self.audio_dialog)
         a.add_command(label="Measure latency (loopback)…", command=self.measure_dialog)
@@ -576,18 +591,22 @@ class App:
 
     def _build(self):
         e = self.engine
-        top = tk.Frame(self.root, bg=C["bg"])
-        top.pack(fill="x", padx=10, pady=(10, 6))
+        # everything between the menu bar and the status bar; PanelLayout places the three
+        # panels (each an outer frame with its content centred in it) and the mixer
+        body = self.body = tk.Frame(self.root, bg=C["bg"])
+        body.pack(fill="both", expand=True)
 
         # --- reels
-        rf = tk.Frame(top, bg=C["panel"])
-        rf.pack(side="left", fill="y")
+        rp = tk.Frame(body, bg=C["panel"])
+        rf = tk.Frame(rp, bg=C["panel"])
+        rf.pack(expand=True)
         self.reels = Reels(rf)
         self.reels.pack(padx=6, pady=6)
 
         # --- tape character (packed before the transport so it never gets squeezed out)
-        kf = tk.Frame(top, bg=C["panel"])
-        kf.pack(side="right", fill="y")
+        kp = tk.Frame(body, bg=C["panel"])
+        kf = tk.Frame(kp, bg=C["panel"])
+        kf.pack(expand=True)
         hdr = tk.Frame(kf, bg=C["panel"])
         hdr.pack(fill="x", padx=8, pady=(8, 2))
         tk.Label(hdr, text="TAPE CHARACTER", bg=C["panel"], fg=C["dim"], font=(FONT, 8, "bold")).pack(side="left")
@@ -623,8 +642,9 @@ class App:
         Btn(mf, "UNDO TAKE", self.undo, font=(FONT, 7, "bold"), padx=4).pack(pady=(6, 0), fill="x")
 
         # --- transport
-        tf = tk.Frame(top, bg=C["panel"])
-        tf.pack(side="left", fill="both", expand=True, padx=10)
+        tp = tk.Frame(body, bg=C["panel"])
+        tf = tk.Frame(tp, bg=C["panel"])
+        tf.pack(fill="x", expand=True)
         head = tk.Frame(tf, bg=C["panel"])
         head.pack(fill="x", padx=12, pady=(10, 0))
         tk.Label(head, text="16", bg=C["panel"], fg=C["amber"], font=(FONT, 16, "bold")).pack(side="left")
@@ -693,8 +713,7 @@ class App:
         Btn(loc2, "TAP", self.tap_tempo, font=small).pack(side="left", padx=(6, 2))
 
         # --- mixer
-        mix = tk.Frame(self.root, bg=C["bg"])
-        mix.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        mix = tk.Frame(body, bg=C["bg"])
         self.mix_frame = mix
         self.fader_len = 150
         mix.bind("<Configure>", self._on_mix_resize)
@@ -743,7 +762,7 @@ class App:
         self.root.after(300, self._align_master)
 
         sb = tk.Frame(self.root, bg=C["black"])
-        sb.pack(fill="x", side="bottom", before=mix)
+        sb.pack(fill="x", side="bottom", before=body)
         self.perf = tk.Frame(sb, bg=C["black"])
         tk.Label(self.perf, text="CPU", bg=C["black"], fg=C["dim"], font=(FONT, 7, "bold")).pack(side="left", padx=(10, 4))
         self.perf_w, self.perf_h = int(110 * theme.UI), int(8 * theme.UI)
@@ -762,6 +781,53 @@ class App:
         if self.perf_var.get():
             self.perf.pack(side="right")
         self.status.pack(side="left", fill="x", expand=True)
+        self.layout = PanelLayout(body, dict(reels=rp, transport=tp, tape=kp), mix, self.cfg.get("layout"),
+                                  self._layout_changed, self._mixer_min)
+
+    # ---------------------------------------------------- panel layout
+    def _mixer_min(self):
+        """The mixer at its narrowest: every strip at the width its controls need."""
+        strip = max(int(62 * theme.UI), self.strips[0].winfo_reqwidth())
+        return (NUM_TRACKS + 1) * (strip + 2) + int(7 * theme.UI)
+
+    def _layout_choice(self):
+        s = self.layout.settings if hasattr(self, "layout") else layoutmod.clean_settings(self.cfg.get("layout"))
+        return ("classic" if s["mode"] == "classic" else s["side"]), s["show_reels"]
+
+    def set_layout(self, choice):
+        """choice: "classic", or "left" / "right" for the panels in a column on that side."""
+        if choice == "classic":
+            self.layout.set_mode("classic")
+        else:
+            self.layout.set_mode("column", choice)
+        self._fit_job = self.root.after(150, lambda: self._fit_faders(self.mix_frame.winfo_height(), True))
+
+    def set_reels(self, show):
+        self.layout.set_reels(show)
+
+    def _layout_changed(self, settings):
+        self.cfg["layout"] = settings
+        self.save_cfg()
+        choice, reels = self._layout_choice()
+        if hasattr(self, "layout_var"):
+            self.layout_var.set(choice)
+            self.reels_var.set(reels)
+        self.root.after_idle(self._update_minsize)
+
+    def _update_minsize(self):
+        """The smallest window that still shows every control, for the current layout."""
+        r, lay, g = self.root, self.layout, PanelLayout.GAP
+        r.update_idletasks()
+        strip_h = self.strips[0].winfo_reqheight() - self.fader_len + int(110 * theme.UI)
+        vis = [lay.panels[n] for n in lay.visible()]
+        if lay.settings["mode"] == "classic":
+            w = max(lay.row.winfo_reqwidth(), self._mixer_min()) + 2 * g
+            h = max(p.winfo_reqheight() for p in vis) + strip_h + g + 12
+        else:
+            w = lay.min_width() + lay.divider.winfo_reqwidth() + self._mixer_min() + 2 * g
+            h = max(sum(p.winfo_reqheight() for p in vis) + g * (len(vis) - 1), strip_h) + g + 6
+        h += self.menu_bar.winfo_reqheight() + self.status.winfo_reqheight()
+        r.minsize(min(w, r.winfo_screenwidth() - 40), min(h, r.winfo_screenheight() - 80))
 
     # ---------------------------------------------------- smooth resizing
     STRIP_MAX = 120  # widest a channel strip gets (x UI scale), so huge screens don't stretch it
@@ -774,6 +840,8 @@ class App:
         if pad != getattr(self, "_mix_pad", 0):
             self._mix_pad = pad
             self.mix_inner.pack_configure(padx=pad)
+        if hasattr(self, "layout"):
+            self.layout.align_row(pad)
         # Resize faders only once the window has stopped changing size, so the
         # layout is recomputed once instead of on every intermediate size.
         if self._fit_job is not None:
@@ -1839,7 +1907,8 @@ class App:
             put(self.speed_lbl, text=f"Speed {e.speed * 100:.1f}%")
             blink = (time.monotonic() % 0.8) < 0.45
             playing = e.state == "play"
-            self.reels.draw(pos_s, max(15 * 60, e.content_seconds() * 1.25), e.recording, playing)
+            if self.layout.show_reels:  # hidden: nothing to draw (saves CPU)
+                self.reels.draw(pos_s, max(15 * 60, e.content_seconds() * 1.25), e.recording, playing)
             for s in self.strips:
                 s.tick(blink)
             for b_ in self.master_fx_buttons:
