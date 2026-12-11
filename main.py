@@ -535,9 +535,20 @@ class App:
         self.reels_var = tk.BooleanVar(value=reels)
         v.add_checkbutton(label="Tape animation (reels)", variable=self.reels_var,
                           command=lambda: self.set_reels(self.reels_var.get()))
+        self.perf_var = tk.BooleanVar(value=self.cfg.get("perf_meter", True))
+        v.add_checkbutton(label="Performance meter (status bar)", variable=self.perf_var,
+                          command=self.toggle_perf_meter)
         v.add_separator()
-        v.add_command(label="Drag a panel by an empty spot to move it; drag the edge beside the "
-                            "mixer to resize the column", state="disabled")
+        acc = tk.Menu(v, tearoff=0)
+        self.accent_var = tk.StringVar(value=C["amber"])
+        for name, col in ACCENTS:
+            acc.add_radiobutton(label=name, value=col, variable=self.accent_var,
+                                command=lambda: self.set_accent(self.accent_var.get()))
+        acc.add_separator()
+        acc.add_command(label="Custom…", command=self.custom_accent)
+        v.add_cascade(label="Accent colour", menu=acc)
+        v.add_separator()
+        v.add_command(label="Tip: drag a panel by an empty spot to move it", state="disabled")
         m.add_cascade(label="View", menu=v)
         a = tk.Menu(m, tearoff=0)
         a.add_command(label="Audio settings…", command=self.audio_dialog)
@@ -552,17 +563,6 @@ class App:
         o.add_checkbutton(label="Bypass plug-ins with no audio going through them", variable=self.auto_var,
                           command=self.toggle_auto_bypass)
         o.add_separator()
-        acc = tk.Menu(o, tearoff=0)
-        self.accent_var = tk.StringVar(value=C["amber"])
-        for name, col in ACCENTS:
-            acc.add_radiobutton(label=name, value=col, variable=self.accent_var,
-                                command=lambda: self.set_accent(self.accent_var.get()))
-        acc.add_separator()
-        acc.add_command(label="Custom…", command=self.custom_accent)
-        o.add_cascade(label="Accent colour", menu=acc)
-        self.perf_var = tk.BooleanVar(value=self.cfg.get("perf_meter", True))
-        o.add_checkbutton(label="Performance meter (status bar)", variable=self.perf_var,
-                          command=self.toggle_perf_meter)
         o.add_command(label="Keyboard shortcuts…", command=self.shortcuts_dialog)
         m.add_cascade(label="Options", menu=o)
         h = tk.Menu(m, tearoff=0)
@@ -795,12 +795,27 @@ class App:
         return ("classic" if s["mode"] == "classic" else s["side"]), s["show_reels"]
 
     def set_layout(self, choice):
-        """choice: "classic", or "left" / "right" for the panels in a column on that side."""
-        if choice == "classic":
-            self.layout.set_mode("classic")
-        else:
-            self.layout.set_mode("column", choice)
-        self._fit_job = self.root.after(150, lambda: self._fit_faders(self.mix_frame.winfo_height(), True))
+        """choice: "classic", or "left" / "right" for the panels in a column on that side.
+        Done in one step: the faders are sized for the mixer's new height before the window
+        is laid out again, and nothing is painted until everything is in place."""
+        with winutil.no_redraw(int(self.root.wm_frame(), 16)):
+            if choice == "classic":
+                self.layout.set_mode("classic")
+            else:
+                self.layout.set_mode("column", choice)
+            new = self._fader_len_for(self._mixer_height())
+            if abs(new - self.fader_len) >= 6:
+                self._resize_faders(new)
+            self.root.update_idletasks()
+            self._align_master()
+
+    def _mixer_height(self):
+        """The mixer's height in the current layout, worked out before Tk lays it out."""
+        lay, g = self.layout, PanelLayout.GAP
+        h = self.body.winfo_height() - (g + 6)
+        if lay.settings["mode"] == "classic":
+            h -= max(lay.panels[n].winfo_reqheight() for n in lay.visible()) + 6
+        return h
 
     def set_reels(self, show):
         self.layout.set_reels(show)
@@ -824,7 +839,7 @@ class App:
             w = max(lay.row.winfo_reqwidth(), self._mixer_min()) + 2 * g
             h = max(p.winfo_reqheight() for p in vis) + strip_h + g + 12
         else:
-            w = lay.min_width() + lay.divider.winfo_reqwidth() + self._mixer_min() + 2 * g
+            w = lay.min_width() + self._mixer_min() + 3 * g
             h = max(sum(p.winfo_reqheight() for p in vis) + g * (len(vis) - 1), strip_h) + g + 6
         h += self.menu_bar.winfo_reqheight() + self.status.winfo_reqheight()
         r.minsize(min(w, r.winfo_screenwidth() - 40), min(h, r.winfo_screenheight() - 80))
@@ -858,14 +873,22 @@ class App:
         except tk.TclError:
             pass
 
+    def _fader_len_for(self, height):
+        """Fader length that fills a mixer of this height."""
+        fixed = self.strips[0].winfo_reqheight() - self.fader_len
+        return int(max(110 * theme.UI, height - fixed - 8))
+
     def _fit_faders(self, height, force=False):
         self._fit_job = None
         self._fit_widths()
-        fixed = self.strips[0].winfo_reqheight() - self.fader_len
-        new = int(max(110 * theme.UI, min(520 * theme.UI, height - fixed - 8)))
+        new = self._fader_len_for(height)
         if abs(new - self.fader_len) < 6 and not force:
             self._align_master()
             return
+        self._resize_faders(new)
+        self.root.after_idle(self._align_master)
+
+    def _resize_faders(self, new):
         self.fader_len = new
         for s in self.strips:
             s.fader.configure(length=new)
@@ -873,7 +896,6 @@ class App:
         self.m_fader.configure(length=new)
         for m in self.m_meters:
             m.resize(new)
-        self.root.after_idle(self._align_master)
 
     def _fit_widths(self):
         """Wider strips get a slightly thicker fader and meter."""

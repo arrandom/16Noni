@@ -9,13 +9,14 @@ from tests.test_widgets import TkCase
 class SettingsTest(unittest.TestCase):
     def test_defaults_and_bad_values(self):
         self.assertEqual(clean_settings(None), layout.DEFAULTS)
-        s = clean_settings(dict(mode="weird", side="up", order=["reels", "reels", "tape"], width=-5,
+        s = clean_settings(dict(mode="weird", side="up", order=["reels", "reels", "tape"], width=600,
                                 show_reels="no"))
         self.assertEqual(s, layout.DEFAULTS)
 
     def test_good_values_kept(self):
-        raw = dict(mode="column", side="right", order=["tape", "reels", "transport"], width=600, show_reels=False)
+        raw = dict(mode="column", side="right", order=["tape", "reels", "transport"], show_reels=False)
         self.assertEqual(clean_settings(raw), raw)
+        self.assertNotIn("width", clean_settings(dict(raw, width=600)))   # no longer adjustable
 
     def test_defaults_are_not_shared(self):
         s = clean_settings(None)
@@ -81,11 +82,13 @@ class PanelLayoutTest(TkCase):
         self.assertLess(self.panels["tape"].winfo_rootx(), self.mixer.winfo_rootx())
         self.assertEqual(self.changes[-1]["side"], "left")
 
-    def test_column_width_limits(self):
+    def test_column_width(self):
         self.lay.set_mode("column", "left")
         self.win.update()
         self.assertEqual(self.lay.min_width(), 300)                  # the widest panel
         self.assertLessEqual(self.lay.max_width(), 1200 - 500)       # the mixer keeps its room
+        want = layout.clamp_width(layout.COLUMN_WIDTH * layout.theme.UI, 300, self.lay.max_width())
+        self.assertEqual(self.lay.col.winfo_width(), want)
         self.lay.set_reels(False)
         self.assertEqual(self.lay.min_width(), 250)                  # narrower without the reels
 
@@ -113,6 +116,36 @@ class PanelLayoutTest(TkCase):
         handle.event_generate("<ButtonRelease-1>", rootx=12, rooty=11)
         self.assertEqual(self.lay.settings["order"], list(layout.PANELS))
         self.assertEqual(self.changes, [])
+
+    def test_the_mixer_is_never_unpacked(self):
+        """Unpacking it would remap hundreds of windows: a slow, visible redraw."""
+        unmapped = []
+        self.mixer.bind("<Unmap>", lambda e: unmapped.append(e.widget))
+        self.lay.set_mode("column", "left")
+        self.lay.set_mode("column", "right")
+        self.lay.set_mode("classic")
+        self.lay.set_reels(False)
+        self.win.update()
+        self.assertEqual(unmapped, [])
+        self.assertEqual(self.mixer.winfo_manager(), "pack")
+
+    def test_moving_a_panel_leaves_the_mixer_alone(self):
+        self.lay.set_mode("column", "left")
+        self.win.update()
+        before = (self.mixer.winfo_rootx(), self.mixer.winfo_width(), self.mixer.winfo_height())
+        configured = []
+        self.mixer.bind("<Configure>", lambda e: configured.append(e))
+        handle = self.panels["reels"].winfo_children()[0]
+        tape = self.panels["tape"]
+        x, y = handle.winfo_rootx() + 2, handle.winfo_rooty() + 2
+        end = tape.winfo_rooty() + tape.winfo_height() - 2
+        handle.event_generate("<ButtonPress-1>", rootx=x, rooty=y)
+        handle.event_generate("<B1-Motion>", rootx=x, rooty=end, state=0x100)
+        handle.event_generate("<ButtonRelease-1>", rootx=x, rooty=end)
+        self.win.update()
+        self.assertEqual(self.lay.settings["order"], ["transport", "tape", "reels"])
+        self.assertEqual(configured, [])
+        self.assertEqual((self.mixer.winfo_rootx(), self.mixer.winfo_width(), self.mixer.winfo_height()), before)
 
 
 if __name__ == "__main__":

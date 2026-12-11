@@ -1,9 +1,11 @@
 """Where the three panels (tape reels, transport, tape character) sit around the mixer.
 
 Classic: the panels in a row above the mixer. Column: the panels stacked beside the mixer,
-on the left or the right, in a column whose width is set by dragging the edge between
-column and mixer. In both, a panel is moved by dragging it from an empty spot, and the
-reels can be hidden (no animation to draw)."""
+on the left or the right. In both, a panel is moved by dragging it from an empty spot, and
+the reels can be hidden (no animation to draw).
+
+Re-laying out is kept cheap: the mixer (hundreds of native windows) is never unpacked, only
+moved, and moving a panel repacks just the panels."""
 import tkinter as tk
 
 import theme
@@ -11,7 +13,8 @@ from theme import C
 from widgets import Reels
 
 PANELS = ("reels", "transport", "tape")
-DEFAULTS = dict(mode="classic", side="left", order=list(PANELS), width=470, show_reels=True)
+DEFAULTS = dict(mode="classic", side="left", order=list(PANELS), show_reels=True)
+COLUMN_WIDTH = 470   # x UI scale; never narrower than the widest panel
 
 
 def clean_settings(raw):
@@ -25,9 +28,6 @@ def clean_settings(raw):
     order = raw.get("order")
     if isinstance(order, list) and sorted(order) == sorted(PANELS):
         s["order"] = list(order)
-    w = raw.get("width")
-    if isinstance(w, (int, float)) and 100 <= w <= 4000:
-        s["width"] = int(w)
     if isinstance(raw.get("show_reels"), bool):
         s["show_reels"] = raw["show_reels"]
     return s
@@ -68,14 +68,10 @@ class PanelLayout:
         self.row = tk.Frame(body, bg=C["bg"])
         self.col = tk.Frame(body, bg=C["bg"])
         self.col.pack_propagate(False)
-        self.divider = tk.Frame(body, bg=C["bg"], cursor="sb_h_double_arrow", width=int(8 * theme.UI))
-        self.divider.bind("<B1-Motion>", self._divide)
-        self.divider.bind("<ButtonRelease-1>", lambda e: self._changed())
-        self.divider.bind("<Enter>", lambda e: self.divider.configure(bg=C["line"]))
-        self.divider.bind("<Leave>", lambda e: self.divider.configure(bg=C["bg"]))
         self.marker = tk.Frame(body, bg=C["amber"])
         self._drag = None
         self._row_pad = 0
+        self._mode = None          # the arrangement currently packed (mode, side)
         for name, panel in panels.items():
             for w in self._handles(panel):
                 w.bind("<ButtonPress-1>", lambda e, n=name: self._press(n, e), add="+")
@@ -105,7 +101,7 @@ class PanelLayout:
 
     def set_reels(self, show):
         self.s["show_reels"] = bool(show)
-        self.apply()
+        self._pack_panels()
         self._changed()
 
     def _changed(self):
@@ -113,27 +109,47 @@ class PanelLayout:
 
     # ------------------------------------------------------------ packing
     def apply(self):
-        for w in (self.row, self.col, self.divider, self.mixer, *self.panels.values()):
-            w.pack_forget()
+        """Puts the row or the column, and the mixer, where the settings say."""
         g = self.GAP
+        mode = (self.s["mode"], self.s["side"])
+        if mode != self._mode:
+            self._mode = mode
+            for w in (self.row, self.col, *self.panels.values()):
+                w.pack_forget()
+            first = self.mixer.winfo_manager() != "pack"
+            if self.s["mode"] == "classic":
+                opts = dict(side="top", fill="both", expand=True, padx=g, pady=(0, 6))
+                self.row.pack(side="top", fill="x", padx=g + self._row_pad, pady=(g, 6))
+            else:
+                side = self.s["side"]
+                far = (g, 0) if side == "left" else (0, g)
+                opts = dict(side=side, fill="both", expand=True, padx=(far[1], far[0]), pady=(g, 6))
+                self.col.pack(side=side, fill="y", padx=(far[0], g) if side == "left" else (g, far[1]),
+                              pady=(g, 6))
+            if first:
+                self.mixer.pack(**opts)
+            else:
+                self.mixer.pack_configure(**opts)  # moved, never unmapped: no full redraw
+            # the row / column must come first in the packing order, before the mixer
+            (self.row if self.s["mode"] == "classic" else self.col).pack_configure(before=self.mixer)
+        self._pack_panels()
+
+    def _pack_panels(self):
+        """(Re)packs just the panels, in order, in the row or the column."""
+        g = self.GAP
+        for p in self.panels.values():
+            p.pack_forget()
         vis = self.visible()
         if self.s["mode"] == "classic":
-            self.row.pack(side="top", fill="x", padx=g + self._row_pad, pady=(g, 6))
-            self.mixer.pack(side="top", fill="both", expand=True, padx=g, pady=(0, 6))
             for i, n in enumerate(vis):
                 wide = n == "transport"
                 self.panels[n].pack(in_=self.row, side="left", fill="both" if wide else "y", expand=wide,
                                     padx=(0 if i == 0 else g, 0))
         else:
-            side = self.s["side"]
-            far = (g, 0) if side == "left" else (0, g)
-            self.col.pack(side=side, fill="y", padx=far, pady=(g, 6))
-            self.divider.pack(side=side, fill="y", pady=(g, 6))
-            self.mixer.pack(side=side, fill="both", expand=True, padx=far[::-1], pady=(g, 6))
             for i, n in enumerate(vis):
                 self.panels[n].pack(in_=self.col, side="top", fill="both", expand=True,
                                     pady=(0 if i == 0 else g, 0))
-            self.col.configure(width=self._column_width(self.s["width"]))
+            self.col.configure(width=self.column_width())
         for n in vis:
             self.panels[n].lift()  # above the row / column frame they are packed in
         self.body.after_idle(self._fit_column)
@@ -153,30 +169,18 @@ class PanelLayout:
         return max(self.panels[n].winfo_reqwidth() for n in self.visible())
 
     def max_width(self):
-        return self.body.winfo_width() - 2 * self.GAP - self.divider.winfo_reqwidth() - self.mixer_min()
+        return self.body.winfo_width() - 3 * self.GAP - self.mixer_min()
 
-    def _column_width(self, width_ui):
-        return clamp_width(width_ui * theme.UI, self.min_width(), self.max_width())
-
-    def column_px(self):
-        return self.col.winfo_width()
+    def column_width(self):
+        return clamp_width(COLUMN_WIDTH * theme.UI, self.min_width(), self.max_width())
 
     def _fit_column(self):
         """Keeps the column inside its limits when the window or the panels change size."""
         if self.s["mode"] != "column" or self.body.winfo_width() <= 1:
             return
-        want = self._column_width(self.s["width"])
+        want = self.column_width()
         if int(self.col.cget("width")) != want:
             self.col.configure(width=want)
-
-    def _divide(self, e):
-        if self.s["side"] == "left":
-            w = e.x_root - self.col.winfo_rootx()
-        else:
-            w = self.col.winfo_rootx() + self.col.winfo_width() - e.x_root
-        w = clamp_width(w, self.min_width(), self.max_width())
-        self.s["width"] = int(round(w / theme.UI))
-        self.col.configure(width=w)
 
     # ------------------------------------------------------------ dragging a panel
     @staticmethod
@@ -244,5 +248,5 @@ class PanelLayout:
         new = reorder(self.s["order"], d["name"], d["before"])
         if new != self.s["order"]:
             self.s["order"] = new
-            self.apply()
+            self._pack_panels()   # the mixer stays as it is
             self._changed()

@@ -135,15 +135,15 @@ It also applies to the mixdown export while it is on, and is saved with the sess
 ## Look
 A flat dark interface: buttons light up softly under the mouse, faders and knobs turn to the
 accent colour while you use them, and the title bar and menus are dark too.
-Options → Accent colour changes the accent (amber by default) everywhere, with presets or any
+View → Accent colour changes the accent (amber by default) everywhere, with presets or any
 custom colour.
 
-**Layout (View menu):** the three panels (reels, transport, tape character) sit above the
-mixer, or in a column on the left or the right of it. In the column, drag the edge between
-column and mixer to make it wider or narrower (the channels never get narrower than their
-controls). In both layouts, drag a panel by an empty spot to move it before or after the
-others. *Tape animation* hides the reels, which saves the CPU spent drawing them; the other
-panels take the room. All of this is remembered from one session to the next.
+**View menu:** the three panels (reels, transport, tape character) sit above the mixer, or
+in a column on the left or the right of it; the faders always fill the mixer's height. In
+both layouts, drag a panel by an empty spot to move it before or after the others.
+*Tape animation* hides the reels, which saves the CPU spent drawing them; the other panels
+take the room. The performance meter and the accent colour are here too. All of this is
+remembered from one session to the next.
 
 **Icon:** the logo is in `assets\logo.svg` (rendered to `assets\logo.png`). To use another one, run
 `python make_icon.py path\to\logo.png` (needs Pillow) and rebuild with `crea_exe.bat`.
@@ -151,7 +151,7 @@ The channel strips and the master (as wide as a track) share the window's width 
 meters get a little thicker as they widen), up to a maximum: on very large screens the mixer
 stays centred instead of stretching.
 
-**Performance meter** (Options → Performance meter, on by default): the CPU bar at the right of
+**Performance meter** (View → Performance meter, on by default): the CPU bar at the right of
 the status line shows how much of each audio buffer's time is spent computing it (green, then
 yellow above 60%, red above 85%), with a short peak mark. Close to 100% means dropouts.
 
@@ -218,7 +218,7 @@ Right-click a channel number to import a WAV, export the track or erase it.
 |---|---|
 | `main.py` | The main window: transport, channel strips, menus |
 | `dialogs.py`, `plugin_browser.py` | Dialog windows (shortcuts, audio, latency, effect knobs, export) and the plug-in browser |
-| `layout.py` | Where the panels sit around the mixer (classic or column), dragging and resizing |
+| `layout.py` | Where the panels sit around the mixer (classic or column) and moving them |
 | `widgets.py`, `theme.py` | Flat widgets (button, knob, meter, fader, reels), colours and fonts |
 | `shortcuts.py` | Keyboard shortcuts and the user's key map |
 | `labels.py` | Times, levels and input names as shown on screen |
