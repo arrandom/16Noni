@@ -115,6 +115,13 @@ class KeymapTest(unittest.TestCase):
     def test_labels(self):
         self.assertEqual(Keymap.LABELS["rtz"], "Return to zero")
 
+    def test_undo_has_no_default_key_but_can_get_one(self):
+        km = Keymap()
+        self.assertEqual(km.get("undo"), [])
+        self.assertIsNone(km.action_for("Control-z")[0])
+        km.assign("undo", 0, "Control-z")
+        self.assertEqual(Keymap(km.to_config()).action_for("Control-z")[0], "undo")
+
 
 if __name__ == "__main__":
     unittest.main()

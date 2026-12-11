@@ -18,7 +18,7 @@ SHORTCUTS = [
     ("goto_b", "Go to B", []),
     ("eco", "ECO on / off", []),
     ("mono", "MONO on / off", []),
-    ("undo", "Undo last take", ["Control-z"]),
+    ("undo", "Undo last take", []),
     ("new", "New session", ["Control-n"]),
     ("open", "Open session", ["Control-o"]),
     ("save", "Save session", ["Control-s"]),

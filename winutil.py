@@ -1,4 +1,5 @@
-"""Windows helpers for plug-in editor windows (no-ops on other systems)."""
+"""Windows helpers for plug-in editor windows and redraws (no-ops on other systems)."""
+import contextlib
 import sys
 
 if sys.platform == "win32":
@@ -23,6 +24,22 @@ if sys.platform == "win32":
 
     _u32.GetMonitorInfoW.argtypes = [wt.HANDLE, ctypes.POINTER(_MONITORINFO)]
     _ENUM = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    _u32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    _u32.RedrawWindow.argtypes = [wt.HWND, ctypes.c_void_p, ctypes.c_void_p, wt.UINT]
+
+    @contextlib.contextmanager
+    def no_redraw(hwnd):
+        """Nothing in the window is painted until the block ends, then all of it at once:
+        a big re-layout shows up in one step instead of piece by piece."""
+        WM_SETREDRAW = 0x000B
+        _u32.SendMessageW(hwnd, WM_SETREDRAW, 0, 0)
+        try:
+            yield
+        finally:
+            _u32.SendMessageW(hwnd, WM_SETREDRAW, 1, 0)
+            # RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW
+            _u32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0004 | 0x0400 | 0x0080 | 0x0100)
 
     def thread_windows(thread_id):
         """Visible top-level windows created by the given (native) thread."""
@@ -105,6 +122,10 @@ if sys.platform == "win32":
         _u32.SetWindowPos(hwnd, wt.HWND(-1), x, y, 0, 0, 0x0001 | 0x0040)  # TOPMOST, NOSIZE|SHOWWINDOW
         _u32.SetForegroundWindow(hwnd)
 else:
+    @contextlib.contextmanager
+    def no_redraw(hwnd):
+        yield
+
     def thread_windows(thread_id):
         return []
 
