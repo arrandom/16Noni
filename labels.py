@@ -1,7 +1,7 @@
 """Text shown for times, levels and inputs."""
 
 APP = "16Nøni"
-VERSION = "0.1.1"   # the release tag must match: v0.1.1
+VERSION = "0.2.0"   # the release tag must match: v0.2.0
 
 DESKTOP_OPTS = [("Desktop", (0, 1))]  # recorded in stereo
 
