@@ -23,3 +23,7 @@ def input_options(nin):
     opts = [(f"In {i + 1}", (i,)) for i in range(nin)]
     opts += [(f"In {i + 1}+{i + 2}", (i, i + 1)) for i in range(0, nin - 1, 2)]
     return opts
+
+
+if __name__ == "__main__":
+    print(VERSION)   # used by the build scripts

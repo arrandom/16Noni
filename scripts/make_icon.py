@@ -1,5 +1,5 @@
 r"""(Needs Pillow: python -m pip install pillow.) Makes the app icon from a logo image: assets/icon.png (window) and assets/16noni.ico (exe).
-Usage: python make_icon.py path\to\logo.png   (then rebuild the app with crea_exe.bat)
+Usage: python scripts/make_icon.py path\to\logo.png   (then rebuild the app with scripts/crea_exe.bat)
 Transparent margins are trimmed; a non-square logo is centred on a transparent square."""
 import os
 import sys
@@ -8,7 +8,7 @@ from PIL import Image
 
 # every size Windows asks for at 100/125/150/200% scaling, so it never has to resize
 SIZES = (16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 256)
-here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+here = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
 src = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, "logo.png")
 im = Image.open(src).convert("RGBA")
 im = im.crop(im.getbbox() or (0, 0, im.width, im.height))
