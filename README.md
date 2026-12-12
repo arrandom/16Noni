@@ -18,10 +18,10 @@ The installer is not signed with a paid certificate, so Windows SmartScreen may 
 Sessions and presets from other people are safe to open: plug-ins outside the VST3 folders load only after you agree, and audio is read only from the session's own folder. See [SECURITY.md](SECURITY.md); each release lists the checksums of its files in `SHA256SUMS.txt`.
 
 ## Running from source
-- **From source:** double-click `avvia.bat` (needs Python 3.10+).
-- **Build the app:** `crea_exe.bat` (makes `dist\16Noni\16Noni.exe`).
-- **Build the installer:** `crea_installer.bat` (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)).
-- **Run the tests:** `run_tests.bat` (or `python -m unittest discover -s tests -t .`).
+- **From source:** double-click `scripts\avvia.bat` (needs Python 3.10+), or run `python noni\main.py`.
+- **Build the app:** `scripts\crea_exe.bat` (makes `dist\16Noni\16Noni.exe`).
+- **Build the installer:** `scripts\crea_installer.bat` (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)).
+- **Run the tests:** `scripts\run_tests.bat` (or `python -m unittest discover -s tests -t .`).
 
 On first launch open **Audio → Audio settings** and pick **ASIO** with your interface
 for both input and output. Leave the buffer on *Auto* and set it in the driver's own
@@ -146,7 +146,7 @@ take the room. The performance meter and the accent colour are here too. All of 
 remembered from one session to the next.
 
 **Icon:** the logo is in `assets\logo.svg` (rendered to `assets\logo.png`). To use another one, run
-`python make_icon.py path\to\logo.png` (needs Pillow) and rebuild with `crea_exe.bat`.
+`python scripts\make_icon.py path\to\logo.png` (needs Pillow) and rebuild with `scripts\crea_exe.bat`.
 The channel strips and the master (as wide as a track) share the window's width (faders and
 meters get a little thicker as they widen), up to a maximum: on very large screens the mixer
 stays centred instead of stretching.
@@ -213,7 +213,16 @@ Right-click a channel number to import a WAV, export the track or erase it.
 - Export stems: one 24-bit WAV per recorded track (raw audio, no inserts).
 
 ## Code
-| File | What it does |
+| Folder | What is in it |
+|---|---|
+| `noni` | The app's code (below) |
+| `tests` | Unit tests (Python's own `unittest`, nothing to install) |
+| `scripts` | Run from source, build the exe and the installer, run the tests, make the icon |
+| `assets` | Logo and icons |
+| `installer` | Inno Setup script for the Windows installer |
+| `.github` | Automatic test, build and release on GitHub |
+
+| File in `noni` | What it does |
 |---|---|
 | `main.py` | The main window: transport, channel strips, menus |
 | `dialogs.py`, `plugin_browser.py` | Dialog windows (shortcuts, audio, latency, effect knobs, export) and the plug-in browser |
@@ -231,13 +240,11 @@ Right-click a channel number to import a WAV, export the track or erase it.
 | `fx.py`, `plugindb.py`, `vst3info.py` | Built-in effects, VST3 loading and the plug-in list |
 | `wavio.py`, `metronome.py`, `desktop.py`, `midi.py` | WAV files, click sounds, desktop audio, MIDI input |
 
-The `tests` folder holds the unit tests (Python's own `unittest`, nothing to install).
-
 ## Contributing
 Bug reports and ideas are welcome in [Issues](https://github.com/arrandom/16Noni/issues);
 code through pull requests. Every pull request runs the tests and builds the installer on
 GitHub (Actions → Build): the result can be downloaded from the run to try it.
-To publish a version: set `VERSION` in `labels.py`, merge, then push a tag with the same
+To publish a version: set `VERSION` in `noni/labels.py`, merge, then push a tag with the same
 number (`git tag v0.1.0` and `git push origin v0.1.0`): GitHub builds the installer and
 the portable zip and publishes them as a release.
 

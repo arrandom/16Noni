@@ -48,17 +48,17 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $v = python -c "import labels; print(labels.VERSION)"
+          $v = python noni/labels.py
           if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$v") {
-            throw "Tag $env:GITHUB_REF_NAME does not match VERSION $v in labels.py"
+            throw "Tag $env:GITHUB_REF_NAME does not match VERSION $v in noni/labels.py"
           }
           "version=$v" >> $env:GITHUB_OUTPUT
 
       - name: Build the app
         run: >
-          python -m PyInstaller --noconfirm --windowed --name 16Noni
+          python -m PyInstaller --noconfirm --windowed --name 16Noni --paths noni
           --icon assets\16noni.ico --add-data "assets;assets"
-          --collect-all pedalboard --collect-data sounddevice --collect-all soundcard main.py
+          --collect-all pedalboard --collect-data sounddevice --collect-all soundcard noni\main.py
 
       - name: Portable zip
         shell: pwsh

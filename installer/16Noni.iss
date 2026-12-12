@@ -1,4 +1,4 @@
-﻿; Inno Setup script for 16Nøni. Built by .github/workflows/build.yml (or crea_installer.bat):
+﻿; Inno Setup script for 16Nøni. Built by .github/workflows/build.yml (or scripts/crea_installer.bat):
 ;   iscc /DAppVersion=0.1.0 installer\16Noni.iss
 ; It packs dist\16Noni (made by PyInstaller) into installer\Output\16Noni-<version>-setup.exe.
 

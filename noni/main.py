@@ -41,7 +41,8 @@ from widgets import Btn, Fader, Knob, Meter, Reels, make_fader
 
 SESSION_EXT = ".16n"
 CONFIG_PATH = os.environ.get("NONI_CONFIG") or os.path.join(os.path.expanduser("~"), ".16noni.json")
-ASSETS = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "assets")
+# assets/ sits next to the code folder in the project, next to the exe once built
+ASSETS = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "assets")
 PRESET_EXT = ".16np"
 PRESET_DIR = os.environ.get("NONI_PRESETS") or os.path.join(os.path.expanduser("~"), "Documents", "16Noni Presets")
 
