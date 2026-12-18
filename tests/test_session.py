@@ -26,6 +26,7 @@ def engine_with_content():
     e.sat, e.wow, e.hiss, e.bpm, e.metro, e.mono = 0.6, 0.3, 0.2, 97.0, True, True
     e.metro_sound, e.metro_db, e.monitor, e.tape_engine = "Cowbell", -14.0, "tape", "builtin_tracks"
     e.tape_bypass = True
+    e.punch = True
     e.loop, e.loc_a, e.loc_b = True, 1.25, 3.5
     return e
 
@@ -55,7 +56,7 @@ class SaveLoadTest(TempDirCase):
             self.assertEqual(a.tape.stereo, b.tape.stereo)
             np.testing.assert_array_equal(a.tape.to_array(), b.tape.to_array())
         for k in ("sat", "wow", "hiss", "bpm", "metro", "mono", "metro_sound", "metro_db", "monitor",
-                  "tape_engine", "tape_bypass", "loop", "loc_a", "loc_b"):
+                  "tape_engine", "tape_bypass", "loop", "punch", "loc_a", "loc_b"):
             self.assertEqual(getattr(f, k), getattr(e, k), k)
         self.assertEqual((f.pos, f.undo, f.dirty), (0.0, [], False))
 

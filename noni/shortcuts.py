@@ -10,6 +10,7 @@ SHORTCUTS = [
     ("rew", "Rewind", ["Left"]),
     ("ff", "Fast forward", ["Right"]),
     ("loop", "Loop A–B on / off", ["l"]),
+    ("punch", "Auto punch A–B on / off", ["p"]),
     ("metro", "Click on / off", ["c"]),
     ("tap", "Tap tempo", ["t"]),
     ("set_a", "Set locator A", []),
@@ -73,9 +74,17 @@ class Keymap:
 
     def __init__(self, saved=None):
         self.reset()
+        mine = set()
         for a, keys in (saved or {}).items():
             if a in self.keys and isinstance(keys, list):
                 self.keys[a] = [k for k in keys if isinstance(k, str)][:self.MAX_KEYS]
+                mine.add(a)
+        # the user's choices win: a default key they gave to another action (say, one added
+        # in a later version) is taken off the action that has it by default
+        taken = {k for a in mine for k in self.keys[a]}
+        for a, keys in self.keys.items():
+            if a not in mine:
+                self.keys[a] = [k for k in keys if k not in taken]
         self._index()
 
     def reset(self):

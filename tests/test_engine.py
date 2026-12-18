@@ -216,6 +216,143 @@ class RecordTest(unittest.TestCase):
         np.testing.assert_allclose(tr.tape.read(0, 3 * N - 50), ramp[:3 * N - 50], atol=1e-7)
 
 
+
+def stamp_feed(e, blocks, value=None, chan=0):
+    """Processes blocks whose input is the playhead position (/1e6) at each sample, or a
+    constant: what lands on the tape shows where and when it was recorded."""
+    out = []
+    for _ in range(blocks):
+        inp = np.zeros((N, 2), F32)
+        inp[:, chan] = (e.pos + np.arange(N)) / 1e6 if value is None else value
+        out.append(e.process(inp, N))
+    return np.concatenate(out)
+
+
+class PrerollPunchTest(unittest.TestCase):
+    def engine(self, bars=0, lat=0):
+        e = quiet_engine()
+        e.bpm = 300.0                      # one bar = 0.8 s
+        e.preroll_bars = bars
+        e.lat_measured = lat
+        e.tracks[0].armed = True
+        return e
+
+    def test_preroll_starts_before_and_records_from_the_playhead(self):
+        e = self.engine(bars=1)
+        e.locate(1.0)
+        e.record()
+        bar = int(0.8 * SR)
+        self.assertEqual((e.state, e.recording, e.pos), ("play", False, float(SR - bar)))
+        stamp_feed(e, bar // N)            # the pre-roll: nothing recorded
+        self.assertFalse(e.recording)
+        self.assertEqual(e.tracks[0].tape.length, 0)
+        stamp_feed(e, 4)
+        self.assertTrue(e.recording)
+        tape = e.tracks[0].tape
+        start = SR                          # the take starts exactly where the playhead was
+        self.assertEqual(tape.read(start - 10, 10).tolist(), [0.0] * 10)
+        got = tape.read(start, 2 * N)
+        np.testing.assert_allclose(got, (start + np.arange(2 * N)) / 1e6, atol=1e-7)
+        e.record()                          # R ends the take; the tape keeps playing
+        self.assertEqual((e.recording, e.take, e.state), (False, None, "play"))
+
+    def test_preroll_from_the_start_runs_before_the_tape_in_silence(self):
+        e = self.engine(bars=1)
+        e.tracks[1].tape.write(0, np.full(10 * N, 0.5, F32))  # audio right at the start
+        e.count_in = False
+        e.record()
+        self.assertLess(e.pos, 0)
+        out = stamp_feed(e, 20)
+        self.assertFalse(out.any())         # before the tape: silence, not its first sample
+        self.assertEqual(e.tracks[0].tape.length, 0)
+
+    def test_count_in_click_only_during_the_preroll(self):
+        for count_in in (True, False):
+            e = self.engine(bars=1)
+            e.count_in = count_in
+            e.record()
+            pre = stamp_feed(e, int(0.8 * SR) // N)
+            self.assertEqual(np.abs(pre).max() > 0.05, count_in)
+            rec = stamp_feed(e, 200, value=0.0)  # recording (input silent), click off: no click
+            self.assertTrue(e.recording)
+            self.assertLess(np.abs(rec).max(), 0.05)
+
+    def test_auto_punch_records_exactly_from_a_to_b(self):
+        e = self.engine(lat=100)
+        lat = e.latency_comp
+        tape = e.tracks[0].tape
+        tape.write(0, np.full(12000, 0.5, F32))
+        a, b = 3001, 7003
+        e.loc_a, e.loc_b, e.punch = a / SR, b / SR, True
+        e.record()
+        self.assertEqual(e.take, (a, b))
+        stamp_feed(e, (b - a + lat) // N + 2)
+        self.assertIsNone(e.take)                       # done after B (and the latency)
+        self.assertEqual((e.recording, e.state), (False, "play"))
+        np.testing.assert_array_equal(tape.read(0, a), np.full(a, 0.5, F32))
+        np.testing.assert_allclose(tape.read(a, b - a), (np.arange(a, b) + lat) / 1e6, atol=1e-7)
+        np.testing.assert_array_equal(tape.read(b, 12000 - b), np.full(12000 - b, 0.5, F32))
+        self.assertTrue(e.undo_last_take())
+        np.testing.assert_array_equal(tape.read(0, 12000), np.full(12000, 0.5, F32))
+
+    def test_auto_punch_with_loop_records_a_new_pass_each_time(self):
+        e = self.engine(bars=1)
+        tape = e.tracks[0].tape
+        tape.write(0, np.full(SR * 2, 0.5, F32))
+        e.loc_a, e.loc_b, e.punch, e.loop = 1.0, 1.1, True, True
+        e.record()
+        bar = int(0.8 * SR)
+        pass_blocks = (bar + int(0.1 * SR)) // N + 2
+        stamp_feed(e, pass_blocks, value=0.1)
+        self.assertIsNotNone(e.take)                    # still armed: next pass
+        self.assertLess(e.pos, SR)                      # back in the pre-roll before A
+        stamp_feed(e, pass_blocks, value=0.2)
+        np.testing.assert_allclose(tape.read(SR, int(0.1 * SR)), 0.2)
+        self.assertTrue(e.undo_last_take())             # undo: back to the previous pass
+        np.testing.assert_allclose(tape.read(SR, int(0.1 * SR)), 0.1)
+        np.testing.assert_allclose(tape.read(SR - 100, 100), 0.5)
+
+    def test_auto_punch_while_playing_waits_for_a(self):
+        e = self.engine()
+        e.loc_a, e.loc_b, e.punch = 4 * N / SR, 8 * N / SR, True
+        e.play()
+        e.record()
+        self.assertEqual((e.take, e.recording), ((4 * N, 8 * N), False))
+        stamp_feed(e, 3)
+        self.assertFalse(e.recording)
+        stamp_feed(e, 6)
+        self.assertEqual(e.tracks[0].tape.length, 8 * N)
+        self.assertFalse(e.tracks[0].tape.read(0, 4 * N).any())
+
+    def test_r_while_waiting_cancels_and_records_nothing(self):
+        e = self.engine(bars=1)
+        e.record()
+        stamp_feed(e, 5)
+        e.record()
+        self.assertEqual((e.take, e.recording, e.state), (None, False, "play"))
+        stamp_feed(e, 100)
+        self.assertEqual(e.tracks[0].tape.length, 0)
+
+    def test_punch_without_a_before_b_records_normally(self):
+        e = self.engine()
+        e.loc_a, e.loc_b, e.punch = 2.0, 1.0, True
+        e.record()
+        self.assertEqual((e.take, e.recording), (None, True))
+
+    def test_stop_locate_and_wind_end_a_waiting_take(self):
+        for end in (lambda e: e.stop(), lambda e: e.locate(3.0), lambda e: e.wind(1)):
+            e = self.engine(bars=2)
+            e.record()
+            end(e)
+            self.assertIsNone(e.take)
+            self.assertFalse(e.recording)
+
+    def test_preroll_length_follows_the_tempo(self):
+        e = self.engine(bars=2)
+        e.bpm = 120.0
+        self.assertEqual(e.preroll_samples(), 4 * SR)   # 2 bars of 4 beats at 120 BPM: 4 s
+
+
 class MixerTest(unittest.TestCase):
     def setUp(self):
         self.e = quiet_engine()

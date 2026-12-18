@@ -76,7 +76,7 @@ def save_session(engine, path):
     doc = settings_doc(engine)
     for td, fname in zip(doc["tracks"], files):
         td["file"] = fname
-    doc.update(sr=engine.sr, loop=engine.loop, loc_a=engine.loc_a, loc_b=engine.loc_b)
+    doc.update(sr=engine.sr, loop=engine.loop, punch=engine.punch, loc_a=engine.loc_a, loc_b=engine.loc_b)
     _write_json(path, doc)
     engine.dirty = False
 
@@ -227,7 +227,7 @@ def apply_doc(engine, doc, root, vst_loader=None, inst_loader=None, keep_audio=F
         metro_sound=sound if isinstance(sound, str) else engine.metro_sound,
         monitor=monitor if monitor in ("auto", "input", "tape", "direct") else "auto")
     end = 60 * 60
-    locators = None if keep_audio else dict(loop=bool(doc.get("loop", False)),
+    locators = None if keep_audio else dict(loop=bool(doc.get("loop", False)), punch=bool(doc.get("punch", False)),
                                             loc_a=_num(doc.get("loc_a"), 0, end, 0.0),
                                             loc_b=_num(doc.get("loc_b"), 0, end, 0.0))
     engine.install(tracks, master_fx, values, keep_audio=keep_audio, locators=locators)

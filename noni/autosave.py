@@ -89,7 +89,7 @@ class Autosaver:
         if self.busy():
             return False
         doc = session.settings_doc(engine)
-        doc.update(sr=engine.sr, loop=engine.loop, loc_a=engine.loc_a, loc_b=engine.loc_b,
+        doc.update(sr=engine.sr, loop=engine.loop, punch=engine.punch, loc_a=engine.loc_a, loc_b=engine.loc_b,
                    origin=origin, saved_at=time.time())
         audio, versions = {}, {}
         for tr, td in zip(engine.tracks, doc["tracks"]):

@@ -111,6 +111,10 @@ class Engine:
         self.mono = False             # MONO button on the master
         self._desk = None
         self.loop = False
+        self.punch = False             # auto punch: record only between the locators A and B
+        self.preroll_bars = 0          # bars the tape rolls before a take starts (0, 1, 2)
+        self.count_in = True           # click during the pre-roll, even with the click off
+        self.take = None               # (in, out) samples of the take under way; out None: open
         self.loc_a = 0.0               # secondi
         self.loc_b = 0.0
         self.monitor = "auto"          # auto | input | tape
@@ -289,6 +293,7 @@ class Engine:
     def stop(self, brake=False):
         """brake=True (the transport buttons): a winding tape slows down smoothly."""
         self.recording = False
+        self.take = None
         if brake and self.state in ("rew", "ff"):
             self.state = "brake"
         else:
@@ -300,28 +305,77 @@ class Engine:
             self.stop()
         else:
             self.recording = False
+            self.take = None
             self.play()
 
+    def preroll_samples(self):
+        """The pre-roll: whole 4/4 bars at the session tempo."""
+        return int(round(self.preroll_bars * 4 * 60.0 / max(20.0, self.bpm) * self.sr))
+
+    def punch_range(self):
+        """(in, out) in samples for auto punch, or None when A is not before B."""
+        if not self.punch or self.loc_b <= self.loc_a:
+            return None
+        return int(round(self.loc_a * self.sr)), int(round(self.loc_b * self.sr))
+
     def record(self):
-        """Senza trasporto: parte in registrazione. In play: punch-in / punch-out."""
+        """Stopped: starts a take, after the pre-roll if there is one; with auto punch the
+        take runs from A to B (the tape starts the pre-roll before A). Playing: punch-in /
+        punch-out by hand, or with auto punch before A, punches in when the tape gets there.
+        During a take (also while it waits for its start): ends it."""
         if not self.any_armed():
             return False
         if self.nin == 0 and not any(t.armed and t.source in ("midi", "desktop") for t in self.tracks):
             return False
-        if self.state == "play":
+        rng = self.punch_range()
+        if self.take is not None:
+            self.take = None
+            self.recording = False
+        elif self.state == "play":
             if self.recording:
                 self.recording = False
+            elif rng is not None and self.pos < rng[0]:
+                self.take = rng
             else:
                 self.undo = []
                 self.recording = True
         else:
-            self.undo = []
-            self.recording = True
+            pre = self.preroll_samples()
+            if rng is not None:
+                self.take = rng
+                self.pos = float(rng[0] - pre)
+            elif pre > 0:
+                at = int(round(self.pos))
+                self.take = (at, None)
+                self.pos = float(at - pre)    # may be before the start of the tape: silence
+            else:
+                self.undo = []
+                self.recording = True
             self.state = "play"
         return True
 
+    def _take_step(self):
+        """Once per block while a take is under way: recording (and so input monitoring)
+        on from its start, off once the input that belongs before its end has come in."""
+        a, b = self.take
+        if b is not None and self.pos >= b + self._take_tail():
+            self.recording = False
+            if self.loop:                     # loop + auto punch: another pass, pre-roll included
+                self.pos = float(a - self.preroll_samples())
+            else:
+                self.take = None
+            return
+        rec = self.pos >= a
+        if rec and not self.recording:
+            self.undo = []                    # Undo last take undoes this pass only
+        self.recording = rec
+
+    def _take_tail(self):
+        return max((self._rec_offset(t) for t in self.tracks if t.armed), default=0)
+
     def wind(self, direction):
         self.recording = False
+        self.take = None
         cur = self.speed if self.state == "play" else (self.wind_v if self.state == "brake" else 0.0)
         self.state = "rew" if direction < 0 else "ff"
         self.wind_t = 0.0
@@ -356,6 +410,9 @@ class Engine:
 
     def locate(self, seconds):
         self.pos = max(0.0, seconds * self.sr)
+        if self.take is not None:
+            self.take = None
+            self.recording = False
 
     def undo_last_take(self):
         if not self.undo or self.recording:
@@ -385,6 +442,8 @@ class Engine:
                     t.peak = 0.0
                 return np.zeros((n, 2), F32)
 
+            if st == "play" and self.take is not None:
+                self._take_step()
             d = self.desktop
             self._desk = d.read(n) if d is not None else None
             L, R = self._mix_block(self.pos, n, self.bus, inp, live=True)
@@ -403,13 +462,14 @@ class Engine:
             if self.state == "play":
                 if self.recording:
                     self._record(inp, n)
-                if self.metro:
+                tk = self.take
+                if self.metro or (self.count_in and tk is not None and self.pos < tk[0]):
                     # the click skips the master, so delay it by the master's latency
                     click = self._click(self.pos - self.master_latency() * self.speed, n)
                     L += click
                     R += click
                 self.pos += n * self.speed
-                if (self.loop and not self.recording and self.loc_b > self.loc_a
+                if (self.loop and not self.recording and self.take is None and self.loc_b > self.loc_a
                         and self.pos >= self.loc_b * self.sr):
                     self.pos = self.loc_a * self.sr
                 if self.pos >= MAX_TAPE_SECONDS * self.sr:
@@ -419,32 +479,38 @@ class Engine:
             np.clip(R, -1.0, 1.0, out=R)
             return np.stack([L, R], 1)
 
+    def _rec_offset(self, tr):
+        """How far before the playhead (samples) the input arriving now belongs on the tape:
+        the round trip for an audio input, the output side only for MIDI."""
+        pre_lat = self.chain_latency(tr.pre) if self.pre_enabled else 0
+        # MIDI arrives with no input latency: the synth's sound only needs the output side
+        out = int(self.lat_out + self.lat_extra_ms * self.sr / 1000.0 + self.master_latency())
+        if tr.source == "midi":
+            return out + (tr.inst[0].latency if tr.inst[0] is not None else 0) + pre_lat
+        if tr.source == "desktop":
+            # what Windows plays now matches what you hear from the tape now; the capture
+            # cushion is a constant (a varying offset would tear the take into pieces)
+            return out + pre_lat + (self.desktop.delay if self.desktop is not None else 0)
+        return self.latency_comp + pre_lat
+
     def _record(self, inp, n):
         speed = self.speed
         p0 = int(round(self.pos))
         m = int(round(self.pos + n * speed)) - p0
         if m <= 0:
             return
-        start_audio = p0 - self.latency_comp
-        # MIDI arrives with no input latency: the synth's sound only needs the output side
-        start_midi = p0 - int(self.lat_out + self.lat_extra_ms * self.sr / 1000.0 + self.master_latency())
+        tk = self.take
         for k, tr in enumerate(self.tracks):
             if not tr.armed:
                 continue
             x = self._live_in.get(k)
             if x is None:
                 continue
-            pre_lat = self.chain_latency(tr.pre) if self.pre_enabled else 0
-            if tr.source == "midi":
-                start = start_midi - (tr.inst[0].latency if tr.inst[0] is not None else 0) - pre_lat
-            elif tr.source == "desktop":
-                # what Windows plays now matches what you hear from the tape now; the capture
-                # cushion is a constant (a varying offset would tear the take into pieces)
-                cushion = self.desktop.delay if self.desktop is not None else 0
-                start = start_midi - pre_lat - cushion
-            else:
-                start = start_audio - pre_lat
-            if start + m <= 0:
+            start = p0 - self._rec_offset(tr)
+            # only inside the take (auto punch: A to B, to the sample) and on the tape
+            lo = max(start, 0, tk[0] if tk is not None else 0)
+            hi = min(start + m, tk[1]) if tk is not None and tk[1] is not None else start + m
+            if hi <= lo:
                 continue
             if m != n:  # varispeed: the tape runs at another speed
                 at = np.arange(m) * (n / m)
@@ -452,8 +518,9 @@ class Engine:
                     x = np.stack([np.interp(at, np.arange(n), c) for c in x]).astype(F32)
                 else:
                     x = np.interp(at, np.arange(n), x).astype(F32)
-            self.undo.append((k, start, tr.tape.read(start, m)))
-            tr.tape.write(start, x)
+            x = x[..., lo - start:hi - start]
+            self.undo.append((k, lo, tr.tape.read(lo, hi - lo)))
+            tr.tape.write(lo, x)
         self.dirty = True
 
     def input_signal(self, inp, chans):
@@ -532,7 +599,7 @@ class Engine:
         sr, v = self.sr, tr.var
         if per_track:
             offs = bus.track_wf(tr).offsets(n, sr, self.wow * v.wow, self.flutter * v.flutter, self.damage * v.damage)
-            idx = np.maximum(base + offs, 0)
+            idx = np.maximum(base + offs, min(base[0], 0))  # before the tape: silence
         lat = self.chain_latency(tr.fx)
         # plug-in delay compensation: the tape is read ahead by the chain's latency
         sig = tr.tape.read_interp(idx + lat * self.speed if lat else idx)
@@ -646,7 +713,7 @@ class Engine:
             base = pos + np.arange(n) * self.speed
             if tape_on and not per_track:
                 idx = base + bus.wf.offsets(n, sr, self.wow, self.flutter, self.damage)
-                np.maximum(idx, 0, out=idx)
+                np.maximum(idx, min(base[0], 0), out=idx)
             else:
                 idx = base
         if live:
@@ -803,6 +870,8 @@ class Engine:
                 setattr(self, k, v)
             self.pos = 0.0
             self.loop = False
+            self.punch = False
+            self.take = None
             self.loc_a = self.loc_b = 0.0
             self.mono = False
             self.tape_bypass = False
@@ -848,6 +917,7 @@ class Engine:
                     setattr(self, k, values[k])
             if locators is not None:
                 self.loop, self.loc_a, self.loc_b = locators["loop"], locators["loc_a"], locators["loc_b"]
+                self.punch = bool(locators.get("punch", False))
             if not keep_audio:
                 self.pos = 0.0
                 self.undo = []
