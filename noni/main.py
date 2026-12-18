@@ -608,14 +608,18 @@ class App:
         hdr = tk.Frame(kf, bg=C["panel"])
         hdr.pack(fill="x", padx=8, pady=(8, 2))
         tk.Label(hdr, text="TAPE CHARACTER", bg=C["panel"], fg=C["dim"], font=(FONT, 8, "bold")).pack(side="left")
-        self.tape_btn = Btn(hdr, "BYPASS", self.toggle_tape_bypass, font=(FONT, 7, "bold"), padx=4)
-        self.tape_btn.pack(side="left", padx=(6, 0))
         self.eng_map = {"Mix": "builtin", "Every track": "builtin_tracks"}
         self.eng_var = tk.StringVar()
         eng_cb = ttk.Combobox(hdr, textvariable=self.eng_var, width=12, state="readonly", style="N.TCombobox",
                               font=(FONT, 8), values=list(self.eng_map))
         eng_cb.pack(side="right")
         eng_cb.bind("<<ComboboxSelected>>", self._engine_changed)
+        # BYPASS: in the panel's top-right corner when the panel is wider than its content,
+        # otherwise at the end of the header row, after APPLIED ON
+        self.tape_btn = Btn(kp, "BYPASS", self.toggle_tape_bypass, font=(FONT, 7, "bold"), padx=4)
+        self._tape_btn_spot = None
+        self._tape_hdr = (kp, kf, hdr, eng_cb)
+        kp.bind("<Configure>", lambda e: self.root.after_idle(self._place_tape_btn), add="+")
         tk.Label(hdr, text="APPLIED ON", bg=C["panel"], fg=C["dim"], font=(FONT, 7, "bold")).pack(side="right", padx=4)
         grid = tk.Frame(kf, bg=C["panel"])
         grid.pack(padx=8)
@@ -1164,6 +1168,24 @@ class App:
 
     def toggle_metro(self):
         self.engine.metro = not self.engine.metro
+
+    def _place_tape_btn(self):
+        kp, kf, hdr, eng_cb = self._tape_hdr
+        b, gap = self._tape_btn_spot, int(6 * theme.UI)
+        bw = self.tape_btn.winfo_reqwidth() + gap
+        content = kf.winfo_reqwidth() - (bw if b == "header" else 0)
+        # the content is centred: the room on its right is half of what the panel has spare
+        spot = "corner" if (kp.winfo_width() - content) / 2 >= bw + gap else "header"
+        if spot == b:
+            return
+        self._tape_btn_spot = spot
+        self.tape_btn.pack_forget()
+        self.tape_btn.place_forget()
+        if spot == "corner":
+            self.tape_btn.place(in_=kp, relx=1.0, x=-gap, y=gap, anchor="ne")
+        else:
+            self.tape_btn.pack(in_=hdr, side="right", before=eng_cb, padx=(gap, 0))
+        self.tape_btn.lift()
 
     def toggle_tape_bypass(self):
         e = self.engine

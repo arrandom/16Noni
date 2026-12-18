@@ -156,7 +156,7 @@ the status line shows how much of each audio buffer's time is spent computing it
 yellow above 60%, red above 85%), with a short peak mark. Close to 100% means dropouts.
 
 ## Tape character
-- **BYPASS** (next to the title) turns the whole tape character off: saturation, wow, flutter,
+- **BYPASS** (top right of the panel, or after *Applied on* when the panel is narrow) turns the whole tape character off: saturation, wow, flutter,
   hiss, age and damage. The knobs keep their values for when you turn it back on, and
   varispeed still works. It is saved with the session and also applies to the mixdown
   export. A key can be set for it in Keyboard shortcuts.
