@@ -206,6 +206,13 @@ Right-click a channel number to import a WAV, export the track or erase it.
   (`01 Guitar.wav`…). Saving again updates those files; renamed or erased tracks' old files
   are removed. Sessions saved by older versions open as before and move to this layout the
   next time they are saved.
+- Autosave: while a session has unsaved changes, a copy is kept in `%USERPROFILE%\.16noni_recovery`
+  (a few seconds after each take, undo or import, and every minute for other changes; only
+  the tracks that changed are written again, in the background). Saving, starting or opening
+  another session, or quitting normally removes it. If 16Nøni closes without that (a crash,
+  a power cut), the next start offers to recover the session: recovered, it is marked as
+  unsaved and *Save* writes it where it was. Declining keeps the copy aside in
+  `.16noni_recovery_declined` until the next time.
 - Session presets (File → Session presets): *Save current settings as preset* stores track
   names, inputs, faders, pans, mute/solo, inserts (with their settings), pre-record inserts,
   instruments, master, tape character and metronome, without any audio, in
@@ -239,6 +246,7 @@ Right-click a channel number to import a WAV, export the track or erase it.
 | `tapestore.py` | The tape: each track's audio, stored in chunks only where recorded |
 | `tape.py` | Tape character: wow and flutter, saturation, hiss, age, damage |
 | `session.py` | Session files (`.16n`) and presets (`.16np`) |
+| `autosave.py` | Recovery copy of unsaved sessions, offered back after a crash |
 | `plugintrust.py` | Which plug-in files a session may load without asking |
 | `latency.py` | Round-trip measurement through a loopback cable |
 | `fx.py`, `plugindb.py`, `vst3info.py` | Built-in effects, VST3 loading and the plug-in list |

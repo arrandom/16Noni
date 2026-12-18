@@ -1,5 +1,7 @@
 """The tape itself: each track's audio, in chunks allocated only where something was
 recorded (an hour of empty tape costs nothing). Mono tracks hold (n,) data, stereo ones (2, n)."""
+import itertools
+
 import numpy as np
 
 F32 = np.float32
@@ -74,13 +76,19 @@ class Lane:
         return c
 
 
+_versions = itertools.count(1)
+
+
 class TapeTrack:
     """A track on the tape: mono, or stereo once something stereo is recorded or imported on
-    it (the desktop audio, a stereo WAV). Mono data is (n,), stereo data is (2, n)."""
+    it (the desktop audio, a stereo WAV). Mono data is (n,), stereo data is (2, n).
+    version: a number that changes whenever the audio does, and that no other track (not even
+    one made later) ever has: autosave writes a track again only when it differs."""
 
     def __init__(self):
         self.l = Lane()
         self.r = None
+        self.version = next(_versions)
 
     @property
     def stereo(self):
@@ -93,10 +101,12 @@ class TapeTrack:
     def clear(self):
         self.l.clear()
         self.r = None
+        self.version = next(_versions)
 
     def make_stereo(self):
         if self.r is None:
             self.r = self.l.copy()  # what was there stays centred
+            self.version = next(_versions)
 
     def read(self, start, n):
         if self.r is None:
@@ -104,6 +114,7 @@ class TapeTrack:
         return np.stack([self.l.read(start, n), self.r.read(start, n)])
 
     def write(self, start, data):
+        self.version = next(_versions)
         data = np.asarray(data, F32)
         if data.ndim == 2:
             if self.r is None and not np.array_equal(data[0], data[1]):

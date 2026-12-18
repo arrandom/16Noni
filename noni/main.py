@@ -19,6 +19,7 @@ from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 
 import numpy as np
 
+import autosave
 import desktop
 import fx
 import metronome
@@ -365,6 +366,9 @@ class App:
         self.mt = mt
         self.engine = Engine()
         self.session_path = None
+        self.autosave = autosave.Autosaver(autosave.default_folder(CONFIG_PATH))
+        self._autosave_next = 0.0
+        self._autosave_warned = None
         self.cfg = self._load_cfg()
         self.engine.pre_enabled = bool(self.cfg.get("pre_slots", False))
         self.engine.auto_bypass = bool(self.cfg.get("auto_bypass", True))
@@ -407,6 +411,7 @@ class App:
         root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
         root.pack_propagate(False)
         self._tick()
+        root.after(700, self._offer_recovery)  # once the window is up
 
     # ---------------------------------------------------------------- config
     def _load_cfg(self):
@@ -1780,6 +1785,56 @@ class App:
             return self.save_session()
         return True
 
+    AUTOSAVE_AUDIO = 5      # s between autosaves when a track's audio changed (after a take...)
+    AUTOSAVE_SETTINGS = 60  # s between autosaves when only settings changed
+
+    def _autosave_service(self):
+        """Keeps a recovery copy of a session with unsaved changes (see autosave.py)."""
+        e, a = self.engine, self.autosave
+        now = time.monotonic()
+        if now < self._autosave_next:
+            return
+        self._autosave_next = now + 1.0
+        if a.error and a.error != self._autosave_warned:
+            self._autosave_warned = a.error
+            self.flash_status(f"Autosave failed: {a.error}")
+        if not e.dirty or e.recording or e.rendering or a.busy():
+            return
+        since = now - a.last
+        if (a.audio_changed(e) and since >= self.AUTOSAVE_AUDIO) or since >= self.AUTOSAVE_SETTINGS:
+            a.save(e, self.session_path)
+
+    def _offer_recovery(self):
+        """After a crash: the autosaved copy of the session that was open, if any."""
+        a = self.autosave
+        doc = a.found()
+        if doc is None:
+            return
+        origin = doc.get("origin") if isinstance(doc.get("origin"), str) else None
+        what = f"the session \"{os.path.splitext(os.path.basename(origin))[0]}\"" if origin else "an unsaved session"
+        when = doc.get("saved_at")
+        when = time.strftime(" (autosaved %d/%m at %H:%M)", time.localtime(when)) if isinstance(when, (int, float)) else ""
+        if not messagebox.askyesno(APP, f"16Nøni was closed without saving {what}{when}.\n\n"
+                                        "Recover it?\n\nNo: the copy is put aside in "
+                                        f"{a.folder}_declined (until the next time you decline)."):
+            a.discard()
+            return
+        try:
+            loader, iloader = self._plugin_loaders(a.doc_path)
+            warns = self.engine.load_session(a.doc_path, loader, iloader)
+        except Exception as ex:
+            messagebox.showerror(APP, f"Could not recover the session:\n{ex}\n\nThe copy is still in {a.folder}.")
+            return
+        self.session_path = origin if origin and os.path.isdir(os.path.dirname(origin)) else None
+        self.refresh_controls()
+        if not self.engine.pre_enabled and any(s for tr in self.engine.tracks for s in tr.pre):
+            self.set_pre(True)
+        self.engine.dirty = True  # recovered, not saved (after refresh_controls, which clears it)
+        self.flash_status("Session recovered. Save it to keep it" +
+                          (f" (Save writes it to {self.session_path})." if self.session_path else "."))
+        if warns:
+            messagebox.showwarning(APP, "Some items could not be loaded:\n" + "\n".join(warns))
+
     def _close_all_editors(self):
         self.mt.close_editor()
         for w in list(self.fx_windows.values()):
@@ -1791,6 +1846,7 @@ class App:
             return
         self._close_all_editors()
         self.engine.reset()
+        self.autosave.clear()
         self._apply_metro_defaults()
         self.session_path = None
         self.refresh_controls()
@@ -1813,6 +1869,7 @@ class App:
             return
         finally:
             self.root.configure(cursor="")
+        self.autosave.clear()
         self.session_path = p
         self.refresh_controls()
         if not self.engine.pre_enabled and any(s for tr in self.engine.tracks for s in tr.pre):
@@ -1946,6 +2003,7 @@ class App:
             messagebox.showerror(APP, f"Saving failed:\n{ex}")
             return False
         moved = self.session_path is not None and os.path.abspath(self.session_path) != target
+        self.autosave.clear()
         self.session_path = target
         self.flash_status(("Session saved in its own folder: " if moved else "Session saved: ")
                           + f"{target}  (audio in Tracks)")
@@ -2044,6 +2102,7 @@ class App:
             if title != self._ui_cache.get("title"):
                 self._ui_cache["title"] = title
                 self.root.title(title)
+            self._autosave_service()
         except Exception as ex:  # never let the UI loop die
             self.status.configure(text=f"UI error: {ex!r}")
         # aim for ~30 fps, but never schedule back-to-back if a frame ran long
@@ -2087,6 +2146,7 @@ class App:
     def quit(self):
         if not self._confirm_discard():
             return
+        self.autosave.clear()  # saved, or left unsaved on purpose: nothing to recover
         self._close_all_editors()
         if self.midi_in is not None:
             self.midi_in.close()
