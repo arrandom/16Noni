@@ -7,6 +7,7 @@ if len(sys.argv) > 3 and sys.argv[1] == "--scan-vst3":  # plug-in scan child pro
     with open(sys.argv[3], encoding="utf-8") as _f:
         vst3info.scan_worker(sys.argv[2], _json.load(_f))
 
+import contextlib
 import json
 import os
 import sys
@@ -721,9 +722,11 @@ class App:
         self.mix_frame = mix
         self.fader_len = 150
         mix.bind("<Configure>", self._on_mix_resize)
+        # the strips sit in `inner`, placed at an explicit size: while the window is being
+        # resized only `mix` follows it, and the strips are laid out once, when it stops
         inner = tk.Frame(mix, bg=C["bg"])
-        inner.pack(fill="both", expand=True)
         self.mix_inner = inner
+        self._mix_fit = None       # (width, height) the strips were last laid out for
         self.strips = []
         for i in range(NUM_TRACKS):
             s = Strip(inner, self, i)
@@ -807,19 +810,10 @@ class App:
                 self.layout.set_mode("classic")
             else:
                 self.layout.set_mode("column", choice)
-            new = self._fader_len_for(self._mixer_height())
-            if abs(new - self.fader_len) >= 6:
-                self._resize_faders(new)
+            # the mixer frame gets its new size (cheap: the strips are placed, not packed)...
             self.root.update_idletasks()
-            self._align_master()
-
-    def _mixer_height(self):
-        """The mixer's height in the current layout, worked out before Tk lays it out."""
-        lay, g = self.layout, PanelLayout.GAP
-        h = self.body.winfo_height() - (g + 6)
-        if lay.settings["mode"] == "classic":
-            h -= max(lay.panels[n].winfo_reqheight() for n in lay.visible()) + 6
-        return h
+            # ...then the strips are laid out once, for that size
+            self._fit_mixer(force=True, paint=False)
 
     def set_reels(self, show):
         self.layout.set_reels(show)
@@ -850,22 +844,44 @@ class App:
 
     # ---------------------------------------------------- smooth resizing
     STRIP_MAX = 120  # widest a channel strip gets (x UI scale), so huge screens don't stretch it
+    FIT_DELAY = 120  # ms without size changes before the strips are laid out again
 
     def _on_mix_resize(self, ev):
-        # The strips share the window's width, up to STRIP_MAX each: past that, the mixer
-        # stays centred. This is cheap, so it follows the window at once.
-        most = (NUM_TRACKS + 1) * (int(self.STRIP_MAX * theme.UI) + 2) + int(7 * theme.UI)
-        pad = max(0, (ev.width - most) // 2)
-        if pad != getattr(self, "_mix_pad", 0):
-            self._mix_pad = pad
-            self.mix_inner.pack_configure(padx=pad)
-        if hasattr(self, "layout"):
-            self.layout.align_row(pad)
-        # Resize faders only once the window has stopped changing size, so the
-        # layout is recomputed once instead of on every intermediate size.
+        """The mixer frame changed size. Laying out the 17 strips (hundreds of native windows)
+        is what costs, so it is done once the window has stopped changing size, in one pass:
+        strip widths, fader lengths and thickness together. The first time, at once."""
+        if (ev.width, ev.height) == self._mix_fit:
+            return
         if self._fit_job is not None:
             self.root.after_cancel(self._fit_job)
-        self._fit_job = self.root.after(150, lambda h=ev.height: self._fit_faders(h))
+        if self._mix_fit is None:
+            self._fit_job = None
+            self._fit_mixer()
+        else:
+            self._fit_job = self.root.after(self.FIT_DELAY, self._fit_mixer)
+
+    def _fit_mixer(self, force=False, paint=True):
+        """Lays the strips out for the mixer frame's current size. paint: pause painting
+        meanwhile and show the result in one go (the caller does it otherwise)."""
+        self._fit_job = None
+        mix = self.mix_frame
+        w, h = mix.winfo_width(), mix.winfo_height()
+        if w <= 1 or h <= 1 or ((w, h) == self._mix_fit and not force):
+            return
+        with winutil.no_redraw(int(self.root.wm_frame(), 16)) if paint else contextlib.nullcontext():
+            self._mix_fit = (w, h)
+            # the strips share the width, up to STRIP_MAX each: past that, the mixer stays centred
+            most = (NUM_TRACKS + 1) * (int(self.STRIP_MAX * theme.UI) + 2) + int(7 * theme.UI)
+            inner_w = min(w, most)
+            pad = (w - inner_w) // 2
+            if hasattr(self, "layout"):
+                self.layout.align_row(pad)
+            self._fit_widths((inner_w - int(7 * theme.UI)) / (NUM_TRACKS + 1) - 2)
+            new = self._fader_len_for(h)
+            if force or abs(new - self.fader_len) >= 6:
+                self._resize_faders(new)
+            self.mix_inner.place(x=pad, y=0, width=inner_w, height=h)
+            self._align_master()
 
     def _align_master(self):
         """Puts the master fader at the same height as the track faders."""
@@ -882,16 +898,6 @@ class App:
         fixed = self.strips[0].winfo_reqheight() - self.fader_len
         return int(max(110 * theme.UI, height - fixed - 8))
 
-    def _fit_faders(self, height, force=False):
-        self._fit_job = None
-        self._fit_widths()
-        new = self._fader_len_for(height)
-        if abs(new - self.fader_len) < 6 and not force:
-            self._align_master()
-            return
-        self._resize_faders(new)
-        self.root.after_idle(self._align_master)
-
     def _resize_faders(self, new):
         self.fader_len = new
         for s in self.strips:
@@ -901,14 +907,9 @@ class App:
         for m in self.m_meters:
             m.resize(new)
 
-    def _fit_widths(self):
+    def _fit_widths(self, strip_w):
         """Wider strips get a slightly thicker fader and meter."""
-        try:
-            self.root.update_idletasks()
-            w = self.strips[0].winfo_width()
-        except tk.TclError:
-            return
-        k = max(0.0, min(1.0, (w / theme.UI - 62) / (self.STRIP_MAX - 62)))  # 0 = narrowest, 1 = widest
+        k = max(0.0, min(1.0, (strip_w / theme.UI - 62) / (self.STRIP_MAX - 62)))  # 0 = narrowest, 1 = widest
         fw, mw = int((16 + 8 * k) * theme.UI), int((8 + 4 * k) * theme.UI)
         if (fw, mw) == getattr(self, "_fit_w", None):
             return
@@ -1544,7 +1545,7 @@ class App:
         for s in self.strips:
             s.show_pre(e.pre_enabled)
         self.root.update_idletasks()
-        self._fit_faders(self.mix_frame.winfo_height(), force=True)
+        self._fit_mixer(force=True)
         if on:
             self.flash_status("Pre-record inserts on: two slots under each input, recorded with the take "
                               "(e.g. an amp sim for a DI guitar).")
@@ -2144,7 +2145,9 @@ def main():
             root = tk.Tk()
             set_icon(root)
             root.bind_class("Toplevel", "<Map>", lambda e: (dark_titlebar(e.widget), win_icons(e.widget)), add="+")
-            App(root, mt)
+            app = App(root, mt)
+            # resizing the window: no full repaint of every child window at each step
+            winutil.fast_resize(int(root.wm_frame(), 16), app.body.winfo_id())
             dark_titlebar(root)
             win_icons(root)
             try:

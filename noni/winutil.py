@@ -28,6 +28,23 @@ if sys.platform == "win32":
     _u32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
     _u32.RedrawWindow.argtypes = [wt.HWND, ctypes.c_void_p, ctypes.c_void_p, wt.UINT]
 
+    _u32.GetClassLongPtrW.restype = ctypes.c_size_t
+    _u32.GetClassLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
+    _u32.SetClassLongPtrW.restype = ctypes.c_size_t
+    _u32.SetClassLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_size_t]
+
+    def fast_resize(*hwnds):
+        """Tk registers its window classes with CS_HREDRAW | CS_VREDRAW: every time a window
+        changes size, Windows repaints it and everything in it from scratch. With hundreds of
+        child windows that makes each step of a window resize cost ~150 ms. Tk's own widgets
+        redraw themselves when their size changes anyway, so the flags are dropped from the
+        classes of these windows (Tk's toplevel and Tk-drawn child classes). Process-wide."""
+        GCL_STYLE, REDRAW = -26, 0x0001 | 0x0002
+        for h in hwnds:
+            style = _u32.GetClassLongPtrW(h, GCL_STYLE)
+            if style & REDRAW:
+                _u32.SetClassLongPtrW(h, GCL_STYLE, style & ~REDRAW)
+
     @contextlib.contextmanager
     def no_redraw(hwnd):
         """Nothing in the window is painted until the block ends, then all of it at once:
@@ -122,6 +139,9 @@ if sys.platform == "win32":
         _u32.SetWindowPos(hwnd, wt.HWND(-1), x, y, 0, 0, 0x0001 | 0x0040)  # TOPMOST, NOSIZE|SHOWWINDOW
         _u32.SetForegroundWindow(hwnd)
 else:
+    def fast_resize(*hwnds):
+        pass
+
     @contextlib.contextmanager
     def no_redraw(hwnd):
         yield
