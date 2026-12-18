@@ -608,6 +608,8 @@ class App:
         hdr = tk.Frame(kf, bg=C["panel"])
         hdr.pack(fill="x", padx=8, pady=(8, 2))
         tk.Label(hdr, text="TAPE CHARACTER", bg=C["panel"], fg=C["dim"], font=(FONT, 8, "bold")).pack(side="left")
+        self.tape_btn = Btn(hdr, "BYPASS", self.toggle_tape_bypass, font=(FONT, 7, "bold"), padx=4)
+        self.tape_btn.pack(side="left", padx=(6, 0))
         self.eng_map = {"Mix": "builtin", "Every track": "builtin_tracks"}
         self.eng_var = tk.StringVar()
         eng_cb = ttk.Combobox(hdr, textvariable=self.eng_var, width=12, state="readonly", style="N.TCombobox",
@@ -928,7 +930,7 @@ class App:
                 "metro": self.toggle_metro, "tap": self.tap_tempo,
                 "set_a": lambda: self.set_loc("a"), "set_b": lambda: self.set_loc("b"),
                 "goto_a": lambda: self.goto_loc("a"), "goto_b": lambda: self.goto_loc("b"),
-                "eco": self.toggle_eco, "mono": self.toggle_mono, "undo": self.undo,
+                "eco": self.toggle_eco, "mono": self.toggle_mono, "tape_bypass": self.toggle_tape_bypass, "undo": self.undo,
                 "new": self.new_session, "open": self.open_session, "save": self.save_session,
                 "export": self.export_mix}
 
@@ -1162,6 +1164,13 @@ class App:
 
     def toggle_metro(self):
         self.engine.metro = not self.engine.metro
+
+    def toggle_tape_bypass(self):
+        e = self.engine
+        e.tape_bypass = not e.tape_bypass
+        e.dirty = True
+        self.flash_status("Tape character bypassed: clean sound, also in the mixdown export (varispeed stays)."
+                          if e.tape_bypass else "Tape character on.")
 
     def toggle_mono(self):
         e = self.engine
@@ -1943,6 +1952,7 @@ class App:
             self.loop_btn.set_on(e.loop)
             self.click_btn.set_on(e.metro)
             self.mono_btn.set_on(e.mono)
+            self.tape_btn.set_on(e.tape_bypass)
             self.b_eco.set_on(e.eco)
             self._eco_service()
             self._desktop_service()

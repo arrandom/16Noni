@@ -36,7 +36,7 @@ def settings_doc(engine):
                    fx=_slots_doc(tr.fx), pre=_slots_doc(tr.pre)) for tr in engine.tracks]
     return dict(app="16Noni", version=VERSION, tracks=tracks, eco=engine.eco,
                 master_fx=_slots_doc(engine.master_fx),
-                master_db=engine.master_db, tape_engine=engine.tape_engine,
+                master_db=engine.master_db, tape_engine=engine.tape_engine, tape_bypass=engine.tape_bypass,
                 tape={k: getattr(engine, k) for k in engine.TAPE_DEFAULTS},
                 mono=engine.mono, bpm=engine.bpm, metro=engine.metro, metro_db=engine.metro_db,
                 metro_sound=engine.metro_sound, monitor=engine.monitor)
@@ -219,6 +219,7 @@ def apply_doc(engine, doc, root, vst_loader=None, inst_loader=None, keep_audio=F
         tape={k: _num(v, *TAPE_RANGES[k], engine.TAPE_DEFAULTS[k])
               for k, v in (tape.items() if isinstance(tape, dict) else []) if k in TAPE_RANGES},
         eco=bool(doc.get("eco", False)),
+        tape_bypass=bool(doc.get("tape_bypass", False)),
         # sessions from versions with the CHOW engines keep their mix / per-track choice
         tape_engine="builtin_tracks" if eng in ("builtin_tracks", "chow_tracks") else "builtin",
         bpm=_num(doc.get("bpm"), 30, 300, 120.0), metro=bool(doc.get("metro", False)),
