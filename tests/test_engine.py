@@ -292,6 +292,33 @@ class MixerTest(unittest.TestCase):
         e.play()
         np.testing.assert_allclose(e.process(None, N), a, atol=1e-7)
 
+    def test_tape_bypass_is_transparent_in_both_modes(self):
+        a = self.out()
+        for mode in ("builtin", "builtin_tracks"):
+            e = Engine()                     # every tape knob at its default (not zero)
+            e.sr, e.metro = SR, False
+            e.tape_engine = mode
+            e.tracks[0].tape.write(0, np.full(20 * N, 0.5, F32))
+            e.tape_bypass = True
+            e.play()
+            np.testing.assert_allclose(e.process(None, N), a, atol=1e-7, err_msg=mode)
+
+    def test_tape_bypass_keeps_varispeed(self):
+        e = quiet_engine()
+        e.tape_bypass, e.speed = True, 1.5
+        e.tracks[0].tape.write(0, np.full(20 * N, 0.5, F32))
+        e.play()
+        run(e, 2)
+        self.assertAlmostEqual(e.pos, 2 * N * 1.5)
+
+    def test_without_bypass_the_tape_colours_the_sound(self):
+        a = self.out()
+        e = Engine()
+        e.sr, e.metro = SR, False
+        e.tracks[0].tape.write(0, np.full(20 * N, 0.5, F32))
+        e.play()
+        self.assertGreater(np.abs(e.process(None, N) - a).max(), 1e-3)
+
 
 class ClickTest(unittest.TestCase):
     def test_click_on_the_beat_and_outside_the_master(self):

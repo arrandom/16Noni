@@ -18,6 +18,7 @@ SHORTCUTS = [
     ("goto_b", "Go to B", []),
     ("eco", "ECO on / off", []),
     ("mono", "MONO on / off", []),
+    ("tape_bypass", "Tape character bypass on / off", []),
     ("undo", "Undo last take", []),
     ("new", "New session", ["Control-n"]),
     ("open", "Open session", ["Control-o"]),

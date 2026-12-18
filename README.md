@@ -156,6 +156,10 @@ the status line shows how much of each audio buffer's time is spent computing it
 yellow above 60%, red above 85%), with a short peak mark. Close to 100% means dropouts.
 
 ## Tape character
+- **BYPASS** (top right of the panel, or after *Applied on* when the panel is narrow) turns the whole tape character off: saturation, wow, flutter,
+  hiss, age and damage. The knobs keep their values for when you turn it back on, and
+  varispeed still works. It is saved with the session and also applies to the mixdown
+  export. A key can be set for it in Keyboard shortcuts.
 - **Applied on:** *Mix* runs 16Nøni's tape model once on the whole mix. *Every track* runs it
   on each track, like a real multitrack (a bit more CPU).
 - **Per track:** the knobs control all the tracks, but each track has its own hidden values

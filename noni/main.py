@@ -614,6 +614,12 @@ class App:
                               font=(FONT, 8), values=list(self.eng_map))
         eng_cb.pack(side="right")
         eng_cb.bind("<<ComboboxSelected>>", self._engine_changed)
+        # BYPASS: in the panel's top-right corner when the panel is wider than its content,
+        # otherwise at the end of the header row, after APPLIED ON
+        self.tape_btn = Btn(kp, "BYPASS", self.toggle_tape_bypass, font=(FONT, 7, "bold"), padx=4)
+        self._tape_btn_spot = None
+        self._tape_hdr = (kp, kf, hdr, eng_cb)
+        kp.bind("<Configure>", lambda e: self.root.after_idle(self._place_tape_btn), add="+")
         tk.Label(hdr, text="APPLIED ON", bg=C["panel"], fg=C["dim"], font=(FONT, 7, "bold")).pack(side="right", padx=4)
         grid = tk.Frame(kf, bg=C["panel"])
         grid.pack(padx=8)
@@ -928,7 +934,7 @@ class App:
                 "metro": self.toggle_metro, "tap": self.tap_tempo,
                 "set_a": lambda: self.set_loc("a"), "set_b": lambda: self.set_loc("b"),
                 "goto_a": lambda: self.goto_loc("a"), "goto_b": lambda: self.goto_loc("b"),
-                "eco": self.toggle_eco, "mono": self.toggle_mono, "undo": self.undo,
+                "eco": self.toggle_eco, "mono": self.toggle_mono, "tape_bypass": self.toggle_tape_bypass, "undo": self.undo,
                 "new": self.new_session, "open": self.open_session, "save": self.save_session,
                 "export": self.export_mix}
 
@@ -1162,6 +1168,31 @@ class App:
 
     def toggle_metro(self):
         self.engine.metro = not self.engine.metro
+
+    def _place_tape_btn(self):
+        kp, kf, hdr, eng_cb = self._tape_hdr
+        b, gap = self._tape_btn_spot, int(6 * theme.UI)
+        bw = self.tape_btn.winfo_reqwidth() + gap
+        content = kf.winfo_reqwidth() - (bw if b == "header" else 0)
+        # the content is centred: the room on its right is half of what the panel has spare
+        spot = "corner" if (kp.winfo_width() - content) / 2 >= bw + gap else "header"
+        if spot == b:
+            return
+        self._tape_btn_spot = spot
+        self.tape_btn.pack_forget()
+        self.tape_btn.place_forget()
+        if spot == "corner":
+            self.tape_btn.place(in_=kp, relx=1.0, x=-gap, y=gap, anchor="ne")
+        else:
+            self.tape_btn.pack(in_=hdr, side="right", before=eng_cb, padx=(gap, 0))
+        self.tape_btn.lift()
+
+    def toggle_tape_bypass(self):
+        e = self.engine
+        e.tape_bypass = not e.tape_bypass
+        e.dirty = True
+        self.flash_status("Tape character bypassed: clean sound, also in the mixdown export (varispeed stays)."
+                          if e.tape_bypass else "Tape character on.")
 
     def toggle_mono(self):
         e = self.engine
@@ -1943,6 +1974,7 @@ class App:
             self.loop_btn.set_on(e.loop)
             self.click_btn.set_on(e.metro)
             self.mono_btn.set_on(e.mono)
+            self.tape_btn.set_on(e.tape_bypass)
             self.b_eco.set_on(e.eco)
             self._eco_service()
             self._desktop_service()

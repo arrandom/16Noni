@@ -127,6 +127,7 @@ class Engine:
         self.rendering = False
         # tape engine: "builtin" (once on the mix) or "builtin_tracks" (on every track)
         self.tape_engine = "builtin"
+        self.tape_bypass = False      # tape character off (the knobs keep their values; varispeed stays)
         self.eco = False              # Eco: while recording, tape simulation off and plug-ins in low latency
         self.pre_enabled = False      # pre-record insert slots in use (Options menu)
         self.auto_bypass = True       # skip insert chains that have no audio going through them
@@ -256,7 +257,7 @@ class Engine:
 
     @property
     def tape_on(self):
-        return not self.eco_active
+        return not self.tape_bypass and not self.eco_active
 
     @property
     def per_track_tape(self):
@@ -804,6 +805,7 @@ class Engine:
             self.loop = False
             self.loc_a = self.loc_b = 0.0
             self.mono = False
+            self.tape_bypass = False
             self.metro = False
             self.bpm = 120.0
             self.undo = []
@@ -841,7 +843,7 @@ class Engine:
             self.master_fx = master_fx
             for k, v in values.get("tape", {}).items():
                 setattr(self, k, v)
-            for k in ("eco", "tape_engine", "bpm", "metro", "mono", "metro_db", "metro_sound", "monitor"):
+            for k in ("eco", "tape_bypass", "tape_engine", "bpm", "metro", "mono", "metro_db", "metro_sound", "monitor"):
                 if k in values:
                     setattr(self, k, values[k])
             if locators is not None:
