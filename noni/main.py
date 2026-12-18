@@ -722,11 +722,14 @@ class App:
         self.mix_frame = mix
         self.fader_len = 150
         mix.bind("<Configure>", self._on_mix_resize)
-        # the strips sit in `inner`, placed at an explicit size: while the window is being
-        # resized only `mix` follows it, and the strips are laid out once, when it stops
+        # the strips sit in `inner`, placed at an explicit size set by _fit_mixer: width,
+        # fader length and thickness change together, in one layout pass
         inner = tk.Frame(mix, bg=C["bg"])
         self.mix_inner = inner
         self._mix_fit = None       # (width, height) the strips were last laid out for
+        self._mix_exact = False    # ...and whether to the pixel or in steps (while resizing)
+        self._settle_job = None
+        self._last_resize = 0.0
         self.strips = []
         for i in range(NUM_TRACKS):
             s = Strip(inner, self, i)
@@ -844,44 +847,78 @@ class App:
 
     # ---------------------------------------------------- smooth resizing
     STRIP_MAX = 120  # widest a channel strip gets (x UI scale), so huge screens don't stretch it
-    FIT_DELAY = 120  # ms without size changes before the strips are laid out again
+    BIG_STEP = 200   # px: a size change at least this big (full screen <-> window) is shown in one go
+    SETTLE = 150     # ms after the last size change: the exact fit
+    STEP_W = 4       # while resizing, strip width moves in steps of this (x UI scale)...
+    STEP_FADER = 24  # ...and fader length in steps of this (x UI scale)
 
     def _on_mix_resize(self, ev):
-        """The mixer frame changed size. Laying out the 17 strips (hundreds of native windows)
-        is what costs, so it is done once the window has stopped changing size, in one pass:
-        strip widths, fader lengths and thickness together. The first time, at once."""
-        if (ev.width, ev.height) == self._mix_fit:
+        """The mixer frame changed size. Laying the strips out is what costs (hundreds of
+        native windows), so while the size keeps changing they follow it in small steps:
+        in between, the mixer only moves to stay centred, which is cheap. Once the size has
+        settled, everything fits exactly."""
+        # the frame's size now, not the event's: events left over from an earlier size
+        # (a layout switch goes through a few) must not start another layout pass
+        mix = self.mix_frame
+        if (mix.winfo_width(), mix.winfo_height()) == self._mix_fit and self._mix_exact:
             return
-        if self._fit_job is not None:
-            self.root.after_cancel(self._fit_job)
-        if self._mix_fit is None:
-            self._fit_job = None
-            self._fit_mixer()
-        else:
-            self._fit_job = self.root.after(self.FIT_DELAY, self._fit_mixer)
+        self._last_resize = time.perf_counter()
+        if self._fit_job is None:
+            self._fit_job = self.root.after_idle(self._fit_mixer)
+        if self._settle_job is not None:
+            self.root.after_cancel(self._settle_job)
+        self._settle_job = self.root.after(self.SETTLE, self._settle_mixer)
 
-    def _fit_mixer(self, force=False, paint=True):
-        """Lays the strips out for the mixer frame's current size. paint: pause painting
-        meanwhile and show the result in one go (the caller does it otherwise)."""
+    def _settle_mixer(self):
+        # quiet means SETTLE ms with no size change *and* no work on one: a slow step must
+        # not pass for a pause, or the strips would be laid out twice per step
+        left = self.SETTLE - 1000 * (time.perf_counter() - self._last_resize)
+        if left > 5:
+            self._settle_job = self.root.after(int(left), self._settle_mixer)
+            return
+        self._settle_job = None
+        self._fit_mixer(exact=True)
+
+    def _fit_mixer(self, force=False, paint=None, exact=None):
+        """Lays the strips out for the mixer frame's current size: strip width, fader length
+        and thickness together, so the strips are laid out once. exact: fill the size to the
+        pixel (default: the first time and after a jump in size); otherwise widths and lengths move in steps.
+        paint: pause painting and show the result in one go (default: only for a big jump
+        in size, where that is cheaper than painting piece by piece)."""
         self._fit_job = None
         mix = self.mix_frame
         w, h = mix.winfo_width(), mix.winfo_height()
-        if w <= 1 or h <= 1 or ((w, h) == self._mix_fit and not force):
+        if w <= 1 or h <= 1:
             return
+        old = self._mix_fit
+        jump = old is not None and max(abs(w - old[0]), abs(h - old[1])) >= self.BIG_STEP
+        if exact is None:
+            exact = old is None or force or jump  # a jump (full screen <-> window) is done once
+        if not force and (w, h) == old and (self._mix_exact or not exact):
+            return
+        if paint is None:
+            paint = jump
         with winutil.no_redraw(int(self.root.wm_frame(), 16)) if paint else contextlib.nullcontext():
-            self._mix_fit = (w, h)
+            self._mix_fit, self._mix_exact = (w, h), exact
             # the strips share the width, up to STRIP_MAX each: past that, the mixer stays centred
-            most = (NUM_TRACKS + 1) * (int(self.STRIP_MAX * theme.UI) + 2) + int(7 * theme.UI)
-            inner_w = min(w, most)
-            pad = (w - inner_w) // 2
+            n, gap = NUM_TRACKS + 1, int(7 * theme.UI)
+            room = min(w, n * (int(self.STRIP_MAX * theme.UI) + 2) + gap)
+            strip_w = (room - gap) // n - 2
+            new = self._fader_len_for(h)
+            if not exact:
+                strip_w -= strip_w % max(1, int(self.STEP_W * theme.UI))
+                room = n * (strip_w + 2) + gap
+                q = max(1, int(self.STEP_FADER * theme.UI))
+                new = max(int(110 * theme.UI), new - new % q)
+            pad = (w - room) // 2
             if hasattr(self, "layout"):
                 self.layout.align_row(pad)
-            self._fit_widths((inner_w - int(7 * theme.UI)) / (NUM_TRACKS + 1) - 2)
-            new = self._fader_len_for(h)
-            if force or abs(new - self.fader_len) >= 6:
+            self._fit_widths(strip_w)
+            if force or new != self.fader_len:
                 self._resize_faders(new)
-            self.mix_inner.place(x=pad, y=0, width=inner_w, height=h)
+            self.mix_inner.place(x=pad, y=0, width=room, height=h)
             self._align_master()
+        self._last_resize = time.perf_counter()
 
     def _align_master(self):
         """Puts the master fader at the same height as the track faders."""
@@ -1545,7 +1582,7 @@ class App:
         for s in self.strips:
             s.show_pre(e.pre_enabled)
         self.root.update_idletasks()
-        self._fit_mixer(force=True)
+        self._fit_mixer(force=True, paint=True)
         if on:
             self.flash_status("Pre-record inserts on: two slots under each input, recorded with the take "
                               "(e.g. an amp sim for a DI guitar).")
