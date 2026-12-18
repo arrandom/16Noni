@@ -9,6 +9,7 @@ if len(sys.argv) > 3 and sys.argv[1] == "--scan-vst3":  # plug-in scan child pro
 
 import contextlib
 import json
+import math
 import os
 import sys
 import threading
@@ -361,6 +362,8 @@ class Strip(tk.Frame):
 
 # ============================================================== plug-in browser
 class App:
+    PREROLL_CHOICES = {"Off": 0, "1 bar": 1, "2 bars": 2}
+
     def __init__(self, root, mt):
         self.root = root
         self.mt = mt
@@ -372,6 +375,9 @@ class App:
         self.cfg = self._load_cfg()
         self.engine.pre_enabled = bool(self.cfg.get("pre_slots", False))
         self.engine.auto_bypass = bool(self.cfg.get("auto_bypass", True))
+        pre = self.cfg.get("preroll_bars", 0)
+        self.engine.preroll_bars = pre if pre in self.PREROLL_CHOICES.values() else 0
+        self.engine.count_in = bool(self.cfg.get("count_in", True))
         self._apply_metro_defaults()
         set_accent_colors(self.cfg.get("accent", C["amber"]))
         self.plugdb = plugindb.PluginDB(os.path.splitext(CONFIG_PATH)[0] + "_plugins.json", fx.default_vst3_dirs())
@@ -566,6 +572,9 @@ class App:
         self.auto_var = tk.BooleanVar(value=self.engine.auto_bypass)
         o.add_checkbutton(label="Bypass plug-ins with no audio going through them", variable=self.auto_var,
                           command=self.toggle_auto_bypass)
+        self.count_in_var = tk.BooleanVar(value=self.engine.count_in)
+        o.add_checkbutton(label="Click during the pre-roll (count-in), even with the click off",
+                          variable=self.count_in_var, command=self.toggle_count_in)
         o.add_separator()
         o.add_command(label="Keyboard shortcuts…", command=self.shortcuts_dialog)
         m.add_cascade(label="Options", menu=o)
@@ -660,7 +669,7 @@ class App:
         tk.Label(head, text="16", bg=C["panel"], fg=C["amber"], font=(FONT, 16, "bold")).pack(side="left")
         tk.Label(head, text="Nøni", bg=C["panel"], fg=C["text"], font=(FONT, 16, "bold")).pack(side="left")
         tk.Label(head, text="  tape multitrack", bg=C["panel"], fg=C["dim"], font=(FONT, 9)).pack(side="left", pady=(5, 0))
-        self.state_lbl = tk.Label(head, text="STOP", bg=C["panel2"], fg=C["dim"], font=(FONT, 9, "bold"), padx=10, width=7)
+        self.state_lbl = tk.Label(head, text="STOP", bg=C["panel2"], fg=C["dim"], font=(FONT, 9, "bold"), padx=10, width=8)
         self.state_lbl.pack(side="right")
 
         cnt = tk.Frame(tf, bg=C["black"])
@@ -702,6 +711,8 @@ class App:
         self.b_btn.pack(side="left", padx=2)
         self.loop_btn = Btn(loc, "LOOP A–B", self.toggle_loop, font=small)
         self.loop_btn.pack(side="left", padx=(10, 2))
+        self.punch_btn = Btn(loc, "PUNCH A–B", self.toggle_punch, font=small, on_color=C["red"])
+        self.punch_btn.pack(side="left", padx=2)
         self.click_btn = Btn(loc2, "CLICK", self.toggle_metro, font=small)
         self.click_btn.pack(side="left", padx=2)
         self.metro_var = tk.StringVar(value=e.metro_sound)
@@ -721,6 +732,13 @@ class App:
         sp.bind("<FocusOut>", lambda ev: self._bpm())
         tk.Label(loc2, text="BPM", bg=C["panel"], fg=C["dim"], font=small).pack(side="left")
         Btn(loc2, "TAP", self.tap_tempo, font=small).pack(side="left", padx=(6, 2))
+        tk.Label(loc2, text="PRE-ROLL", bg=C["panel"], fg=C["dim"], font=small).pack(side="left", padx=(12, 2))
+        inv = {v: k for k, v in self.PREROLL_CHOICES.items()}
+        self.preroll_var = tk.StringVar(value=inv[e.preroll_bars])
+        pcb = ttk.Combobox(loc2, textvariable=self.preroll_var, values=list(self.PREROLL_CHOICES), width=6,
+                           state="readonly", style="N.TCombobox", font=(FONT, 8))
+        pcb.pack(side="left", padx=2)
+        pcb.bind("<<ComboboxSelected>>", self._preroll_changed)
 
         # --- mixer
         mix = tk.Frame(body, bg=C["bg"])
@@ -974,6 +992,7 @@ class App:
     def _actions(self):
         return {"play": self.toggle_play, "record": self.record, "rtz": self.rtz,
                 "rew": lambda: self.wind(-1), "ff": lambda: self.wind(1), "loop": self.toggle_loop,
+                "punch": self.toggle_punch,
                 "metro": self.toggle_metro, "tap": self.tap_tempo,
                 "set_a": lambda: self.set_loc("a"), "set_b": lambda: self.set_loc("b"),
                 "goto_a": lambda: self.goto_loc("a"), "goto_b": lambda: self.goto_loc("b"),
@@ -1098,6 +1117,8 @@ class App:
         if not e.any_armed():
             self.flash_status("Arm at least one track (the channel's ● REC button) before recording.")
             return
+        if e.punch and e.take is None and not e.recording and e.punch_range() is None:
+            self.flash_status("Auto punch needs A before B: recording without it.")
         if not e.record():
             messagebox.showwarning(APP, "No audio input is active (Audio → Audio settings).")
 
@@ -1208,6 +1229,29 @@ class App:
 
     def toggle_loop(self):
         self.engine.loop = not self.engine.loop
+
+    def toggle_punch(self):
+        e = self.engine
+        e.punch = not e.punch
+        e.dirty = True
+        if not e.punch:
+            self.flash_status("Auto punch off.")
+        elif e.loc_b > e.loc_a:
+            self.flash_status("Auto punch: ● records only from A to B, after the pre-roll. "
+                              "With LOOP A–B on, it records a new pass each time round (Undo takes back the last).")
+        else:
+            self.flash_status("Auto punch on: set A before B (SET A, SET B) to choose what gets recorded.")
+
+    def _preroll_changed(self, _e=None):
+        self.engine.preroll_bars = self.PREROLL_CHOICES[self.preroll_var.get()]
+        self.cfg["preroll_bars"] = self.engine.preroll_bars
+        self.save_cfg()
+        self.root.focus_set()
+
+    def toggle_count_in(self):
+        self.engine.count_in = bool(self.count_in_var.get())
+        self.cfg["count_in"] = self.engine.count_in
+        self.save_cfg()
 
     def toggle_metro(self):
         self.engine.metro = not self.engine.metro
@@ -2049,7 +2093,7 @@ class App:
             put = self._put
             pos_s = e.pos / e.sr
             put(self.counter, text=fmt_time(pos_s))
-            b = int(pos_s / (60.0 / e.bpm))
+            b = math.floor(pos_s / (60.0 / e.bpm))  # the pre-roll can start before the tape: bar 0, -1
             put(self.bar_lbl, text=f"Bar {b // 4 + 1}.{b % 4 + 1}")
             put(self.speed_lbl, text=f"Speed {e.speed * 100:.1f}%")
             blink = (time.monotonic() % 0.8) < 0.45
@@ -2064,10 +2108,12 @@ class App:
                 pk, e.master_peak[i] = e.master_peak[i], 0.0
                 mm.set(pk)
             self.b_play.set_on(playing)
-            self.b_rec.set_on(e.recording and blink)
+            waiting = e.take is not None and not e.recording   # pre-roll, or auto punch before A
+            self.b_rec.set_on((e.recording and blink) or waiting)
             self.b_rew.set_on(e.state == "rew")
             self.b_ff.set_on(e.state == "ff")
             self.loop_btn.set_on(e.loop)
+            self.punch_btn.set_on(e.punch)
             self.click_btn.set_on(e.metro)
             self.mono_btn.set_on(e.mono)
             self.tape_btn.set_on(e.tape_bypass)
@@ -2078,6 +2124,9 @@ class App:
             put(self.b_btn, text=f"B {fmt_time(e.loc_b)}")
             if e.recording:
                 put(self.state_lbl, text="● ECO" if e.eco else "● REC", bg=C["red"], fg=C["black"])
+            elif waiting and playing:
+                put(self.state_lbl, text="◌ PUNCH" if e.take[1] is not None else "◌ PRE",
+                    bg=C["amber"], fg=C["black"])
             elif playing:
                 put(self.state_lbl, text="▶ PLAY", bg=C["green"], fg=C["black"])
             elif e.state in ("rew", "ff"):

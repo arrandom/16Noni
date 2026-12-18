@@ -35,6 +35,19 @@ control panel. Playback uses the interface's outputs 1–2.
    While playing, `R` punches in and out. Recording replaces what was on the tape;
    **UNDO TAKE** (next to the tape character knobs) undoes only the last take.
 
+**Pre-roll** (next to TAP: Off, 1 bar, 2 bars at the session tempo): pressing **●** while
+stopped starts the tape that much earlier, so you hear what comes before, and recording
+starts exactly where the playhead was. From the very start of the tape the pre-roll runs
+in silence before it. During the pre-roll the click counts you in, even with CLICK off
+(Options → *Click during the pre-roll* turns that off).
+
+**Auto punch** (**PUNCH A–B**, key `P`): with A before B, **●** records only from A to B, to
+the sample and with the latency taken into account; the tape starts the pre-roll before A
+and keeps playing after B. Pressed while playing before A, it punches in when the tape gets
+there. With **LOOP A–B** on as well, the tape goes back to the pre-roll after each pass and
+records again: keep playing the part until it is right, then stop; *Undo* takes back only
+the last pass. Pressing **●** again during a take (or its pre-roll) ends it.
+
 Monitor **Auto**: you hear the input while stopped or recording, and the tape while playing.
 
 **Pre-record inserts** (Options → Pre-record inserts): two `PRE` slots under each track's input.
@@ -189,6 +202,7 @@ pick a larger buffer in Audio → Audio settings or use ECO while recording.
 | ← / → | Rewind / fast forward |
 | 0 / Num 0 | Return to zero |
 | L / C | Loop A–B / click |
+| P | Auto punch A–B |
 | T | Tap tempo |
 | Ctrl+N / Ctrl+O / Ctrl+S / Ctrl+E | New / open / save / export mixdown |
 

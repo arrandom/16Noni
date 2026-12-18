@@ -71,6 +71,12 @@ class KeymapTest(unittest.TestCase):
         self.assertEqual(km.action_for("p")[0], "play")
         self.assertIsNone(km.action_for("space")[0])
 
+    def test_a_saved_key_wins_over_a_newer_default(self):
+        km = Keymap({"play": ["p"]})                          # P chosen before punch had it
+        self.assertEqual(km.action_for("p")[0], "play")
+        self.assertEqual(km.get("punch"), [])
+        self.assertEqual(Keymap().get("punch"), ["p"])        # nobody else uses it: default
+
     def test_shift_falls_back_to_the_plain_key(self):
         km = Keymap()
         self.assertEqual(km.action_for("Shift-r"), ("record", "r"))
