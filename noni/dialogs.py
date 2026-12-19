@@ -5,10 +5,10 @@ import threading
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+import audioexport
 import desktop
 import midi
 import theme
-import wavio
 from engine import sd
 from labels import APP, VERSION
 from shortcuts import SHORTCUTS, Keymap, key_from_event, key_label
@@ -147,7 +147,7 @@ def export_mix_window(app, start, end, p):
         try:
             out = e.render_mix(start, end, progress=lambda f: st.update(p=f), cancel=lambda: st["cancel"])
             if out is not None:
-                wavio.write_wav(p, out, e.sr, 24)
+                audioexport.write(p, out, e.sr)   # WAV, FLAC or MP3, by its extension
         except Exception as ex:
             st["err"] = ex
         st["done"] = True

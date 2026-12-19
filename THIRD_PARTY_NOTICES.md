@@ -12,6 +12,8 @@ each under its own license:
 | pedalboard | GPL-3.0 | https://github.com/spotify/pedalboard |
 | JUCE (inside pedalboard) | GPL-3.0 | https://juce.com |
 | VST3 SDK (inside pedalboard) | MIT | https://github.com/steinbergmedia/vst3sdk |
+| LAME (MP3 encoder, inside pedalboard) | LGPL-2.0, used under GPL-3.0 | https://lame.sourceforge.io |
+| libFLAC (FLAC codec, inside JUCE) | BSD-3-Clause | https://xiph.org/flac |
 | python-sounddevice | MIT | https://github.com/spatialaudio/python-sounddevice |
 | PortAudio (inside sounddevice) | MIT | https://www.portaudio.com |
 | SoundCard | BSD-3-Clause | https://github.com/bastibe/SoundCard |
