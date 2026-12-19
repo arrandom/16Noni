@@ -129,6 +129,40 @@ def fx_window(app, owner, s):
     Btn(bf, "Close", lambda: (app.fx_windows.pop(id(s), None), win.destroy())).pack(side="left", padx=4)
 
 
+def confirm_dialog(app, text, ok_label, dont_ask_label="Don't show this again"):
+    """A question with OK / Cancel and a "don't show this again" box. Returns
+    (ok, dont_ask); dont_ask is only True when the box was ticked and OK pressed."""
+    win = tk.Toplevel(app.root, bg=C["panel"])
+    win.title(APP)
+    win.transient(app.root)
+    win.resizable(False, False)
+    res = {"ok": False}
+    tk.Label(win, text=text, bg=C["panel"], fg=C["text"], justify="left", font=(FONT, 9),
+             wraplength=int(420 * theme.UI)).pack(padx=18, pady=(16, 10), anchor="w")
+    dont = tk.BooleanVar(value=False)
+    tk.Checkbutton(win, text=dont_ask_label, variable=dont, bg=C["panel"], fg=C["text"], selectcolor=C["black"],
+                   activebackground=C["panel"], activeforeground=C["text"], font=(FONT, 9)).pack(padx=14, anchor="w")
+    bf = tk.Frame(win, bg=C["panel"])
+    bf.pack(padx=18, pady=(12, 14), anchor="e")
+
+    def close(ok):
+        res["ok"] = ok
+        win.destroy()
+    Btn(bf, ok_label, lambda: close(True)).pack(side="left", padx=(0, 6))
+    Btn(bf, "Cancel", lambda: close(False)).pack(side="left")
+    win.bind("<Return>", lambda e: close(True))
+    win.bind("<Escape>", lambda e: close(False))
+    win.protocol("WM_DELETE_WINDOW", lambda: close(False))
+    win.update_idletasks()
+    x = app.root.winfo_rootx() + (app.root.winfo_width() - win.winfo_width()) // 2
+    y = app.root.winfo_rooty() + (app.root.winfo_height() - win.winfo_height()) // 3
+    win.geometry(f"+{max(0, x)}+{max(0, y)}")
+    win.grab_set()
+    win.focus_set()
+    app.root.wait_window(win)
+    return res["ok"], res["ok"] and bool(dont.get())
+
+
 def progress_window(app, title, text, job, done):
     """Runs job(progress, cancel) on a worker thread behind a progress bar (closing the
     window cancels it), then done(result, error) back on the UI thread."""

@@ -40,7 +40,7 @@ from mainthread import MainThread
 from plugin_browser import PluginBrowser
 from shortcuts import Keymap, key_from_event
 from theme import ACCENTS, C, FONT, MONO, SYM, set_accent_colors
-from widgets import Btn, Fader, Knob, Meter, Reels, make_fader
+from widgets import Btn, Fader, FlatMenu, Knob, Meter, Reels, make_fader
 
 SESSION_EXT = ".16n"
 CONFIG_PATH = os.environ.get("NONI_CONFIG") or os.path.join(os.path.expanduser("~"), ".16noni.json")
@@ -240,7 +240,7 @@ class Strip(tk.Frame):
 
     def _menu(self, e):
         app, idx = self.app, self.idx
-        menu = tk.Menu(self, tearoff=0)
+        menu = FlatMenu(self, tearoff=0)
         menu.add_command(label="Rename", command=lambda: (self.name.focus_set(), self.name.select_range(0, "end")))
         frozen = self.tr.frozen is not None
         menu.add_command(label="Import WAV at playhead…", command=lambda: app.import_wav(idx),
@@ -536,27 +536,27 @@ class App:
         return self.keymap.hint(action)
 
     def _menu(self):
-        m = tk.Menu(self.root)
-        f = tk.Menu(m, tearoff=0)
+        m = FlatMenu(self.root)
+        f = FlatMenu(m, tearoff=0)
         f.add_command(label="New session", command=self.new_session, accelerator=self._hint("new"))
         f.add_command(label="Open session…", command=self.open_session, accelerator=self._hint("open"))
         f.add_command(label="Save", command=self.save_session, accelerator=self._hint("save"))
         f.add_command(label="Save as…", command=lambda: self.save_session(True))
         f.add_separator()
-        pm = tk.Menu(f, tearoff=0)
+        pm = FlatMenu(f, tearoff=0)
         pm.configure(postcommand=lambda: self._fill_presets(pm))
         f.add_cascade(label="Session presets", menu=pm)
         f.add_separator()
         f.add_command(label="Export mixdown (WAV, FLAC or MP3)…", command=self.export_mix,
                       accelerator=self._hint("export"))
-        stems = tk.Menu(f, tearoff=0)
+        stems = FlatMenu(f, tearoff=0)
         for ext in audioexport.STEM_FORMATS:
             stems.add_command(label=audioexport.FORMATS[ext] + "…", command=lambda x=ext: self.export_stems(x))
         f.add_cascade(label="Export all tracks (stems)", menu=stems)
         f.add_separator()
         f.add_command(label="Quit", command=self.quit)
         m.add_cascade(label="File", menu=f)
-        v = tk.Menu(m, tearoff=0)
+        v = FlatMenu(m, tearoff=0)
         choice, reels = self._layout_choice()
         self.layout_var = tk.StringVar(value=choice)
         for value, label in (("classic", "Panels above the mixer"), ("left", "Panels on the left of the mixer"),
@@ -571,7 +571,7 @@ class App:
         v.add_checkbutton(label="Performance meter (status bar)", variable=self.perf_var,
                           command=self.toggle_perf_meter)
         v.add_separator()
-        acc = tk.Menu(v, tearoff=0)
+        acc = FlatMenu(v, tearoff=0)
         self.accent_var = tk.StringVar(value=C["amber"])
         for name, col in ACCENTS:
             acc.add_radiobutton(label=name, value=col, variable=self.accent_var,
@@ -582,12 +582,12 @@ class App:
         v.add_separator()
         v.add_command(label="Tip: drag a panel by an empty spot to move it", state="disabled")
         m.add_cascade(label="View", menu=v)
-        a = tk.Menu(m, tearoff=0)
+        a = FlatMenu(m, tearoff=0)
         a.add_command(label="Audio settings…", command=self.audio_dialog)
         a.add_command(label="Measure latency (loopback)…", command=self.measure_dialog)
         a.add_command(label="Rescan VST3 plug-ins", command=self.start_plugin_scan)
         m.add_cascade(label="Audio", menu=a)
-        o = tk.Menu(m, tearoff=0)
+        o = FlatMenu(m, tearoff=0)
         self.pre_var = tk.BooleanVar(value=self.engine.pre_enabled)
         o.add_checkbutton(label="Pre-record inserts (2 per track, printed on the tape)", variable=self.pre_var,
                           command=lambda: self.set_pre(self.pre_var.get()))
@@ -597,10 +597,13 @@ class App:
         self.count_in_var = tk.BooleanVar(value=self.engine.count_in)
         o.add_checkbutton(label="Click during the pre-roll (count-in), even with the click off",
                           variable=self.count_in_var, command=self.toggle_count_in)
+        self.ask_freeze_var = tk.BooleanVar(value=bool(self.cfg.get("ask_freeze", True)))
+        o.add_checkbutton(label="Explain freezing before freezing a track", variable=self.ask_freeze_var,
+                          command=self.toggle_ask_freeze)
         o.add_separator()
         o.add_command(label="Keyboard shortcuts…", command=self.shortcuts_dialog)
         m.add_cascade(label="Options", menu=o)
-        h = tk.Menu(m, tearoff=0)
+        h = FlatMenu(m, tearoff=0)
         h.add_command(label="Controls and shortcuts", command=self.help)
         m.add_cascade(label="Help", menu=h)
         self._menubar(m)
@@ -1270,6 +1273,10 @@ class App:
         self.save_cfg()
         self.root.focus_set()
 
+    def toggle_ask_freeze(self):
+        self.cfg["ask_freeze"] = bool(self.ask_freeze_var.get())
+        self.save_cfg()
+
     def toggle_count_in(self):
         self.engine.count_in = bool(self.count_in_var.get())
         self.cfg["count_in"] = self.engine.count_in
@@ -1373,7 +1380,7 @@ class App:
         slots = btn.get_slots()
         i = btn.i
         s = slots[i]
-        m = tk.Menu(self.root, tearoff=0)
+        m = FlatMenu(self.root, tearoff=0)
         if getattr(btn, "instrument", False):
             if s is None:
                 self.choose_vst3(btn)
@@ -1400,7 +1407,7 @@ class App:
             self.chain_menu_items(m, slots, btn.chain, btn.owner.replace(" pre-record", ""))
             m.tk_popup(ev.x_root, ev.y_root)
             return
-        add = tk.Menu(m, tearoff=0)
+        add = FlatMenu(m, tearoff=0)
         for name in fx.BUILTINS:
             add.add_command(label=name, command=lambda n=name: self.set_builtin(btn, n))
         if fx.BUILTINS:
@@ -1541,7 +1548,7 @@ class App:
         self._make_slots(clip["slots"], done)
 
     def _master_menu(self, e):
-        m = tk.Menu(self.root, tearoff=0)
+        m = FlatMenu(self.root, tearoff=0)
         self.chain_menu_items(m, self.engine.master_fx, "fx", "Master")
         m.tk_popup(e.x_root, e.y_root)
 
@@ -1870,14 +1877,19 @@ class App:
         if not e.fx_active(tr.fx):
             messagebox.showinfo(APP, f"Track {k + 1} has no active inserts to print.")
             return
-        names = ", ".join(s.name for s in tr.fx if s is not None and s.active)
-        if not messagebox.askyesno(APP, f"Freeze track {k + 1}?\n\nIts inserts ({names}) are printed onto it, "
-                                        "effect tails included, and switched off, so they use no CPU. The pan is "
-                                        "printed too; the fader and the tape character still apply.\n\n"
-                                        "While it is frozen its inserts cannot be changed and it cannot record. "
-                                        "Unfreeze (right-click its number) brings back the original audio and "
-                                        "inserts at any time, also after saving."):
-            return
+        if self.cfg.get("ask_freeze", True):
+            names = ", ".join(s.name for s in tr.fx if s is not None and s.active)
+            ok, dont_ask = dialogs.confirm_dialog(
+                self, f"Freeze track {k + 1}?\n\nIts inserts ({names}) are printed onto it, effect tails "
+                      "included, and switched off, so they use no CPU. The pan is printed too; the fader and "
+                      "the tape character still apply.\n\nWhile it is frozen its inserts cannot be changed and "
+                      "it cannot record. Unfreeze (right-click its number) brings back the original audio and "
+                      "inserts at any time, also after saving.", "Freeze")
+            if not ok:
+                return
+            if dont_ask:
+                self.ask_freeze_var.set(False)
+                self.toggle_ask_freeze()
         for s in tr.fx:                       # its effect windows: nothing to edit while frozen
             self._close_fx_window(s)
 

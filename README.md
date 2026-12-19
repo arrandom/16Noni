@@ -138,6 +138,8 @@ sit before the fader).
   brings back the original audio, pan and inserts at any time: the original is kept, also
   in the saved session (`NN Name - original.wav`). Loading a preset unfreezes every track,
   since it replaces the inserts.
+  A notice explains all this before freezing; tick *Don't show this again* to skip it
+  (*Options → Explain freezing before freezing a track* brings it back).
 - **Plug-in delay compensation:** plug-ins that report latency (linear-phase EQs, look-ahead
   limiters…) are compensated automatically: the tape is read ahead by that amount, so every
   track stays aligned. Master insert latency is added to the recording offset.

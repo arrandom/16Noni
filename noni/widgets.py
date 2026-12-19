@@ -8,6 +8,20 @@ import theme
 from theme import C, FONT, mix
 
 
+class FlatMenu(tk.Menu):
+    """A menu whose unavailable entries are only dimmer than the others. Windows draws the
+    text of a disabled menu entry embossed, like a raised button, unlike every other entry:
+    here such an entry stays enabled but dim, does nothing and does not light up under the
+    mouse."""
+
+    def add(self, itemType, cnf={}, **kw):
+        opts = dict(cnf or {}, **kw)
+        if itemType == "command" and opts.get("state") == "disabled":
+            opts.update(state="normal", command=lambda: None, foreground=C["dim"],
+                        activeforeground=C["dim"], activebackground=self.cget("background"))
+        super().add(itemType, opts)
+
+
 class Btn(tk.Label):
     """Flat button: a slightly lighter fill under the mouse, the accent (or its own colour)
     when on. (tk.Button ignores colours on Windows.)"""

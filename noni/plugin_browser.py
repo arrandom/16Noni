@@ -6,7 +6,7 @@ from tkinter import filedialog, simpledialog, ttk
 import plugindb
 import theme
 from theme import C, FONT
-from widgets import Btn
+from widgets import Btn, FlatMenu
 
 
 class PluginBrowser:
@@ -273,7 +273,7 @@ class PluginBrowser:
 
     def _context(self, e):
         iid = self.tree.identify_row(e.y)
-        m = tk.Menu(self.win, tearoff=0)
+        m = FlatMenu(self.win, tearoff=0)
         if iid in self.iid_path:
             self.tree.selection_set(iid)
             p = self.iid_path[iid]
@@ -283,7 +283,7 @@ class PluginBrowser:
             fav = p in self.db.data["favorites"]
             m.add_command(label="Remove from Favorites" if fav else "Add to Favorites",
                           command=lambda: (self.db.toggle("favorites", p), self.refill()))
-            cats = tk.Menu(m, tearoff=0)
+            cats = FlatMenu(m, tearoff=0)
             known = plugindb.INST_CATEGORIES if self.inst else plugindb.FX_CATEGORIES
             extra = sorted({self.db.info(x)["category"] for x in self.db.paths} - set(known))
             for c in known + extra:
@@ -294,11 +294,11 @@ class PluginBrowser:
             cats.add_command(label="Automatic", command=lambda: self._reset(p, "category"))
             m.add_cascade(label="Category", menu=cats)
             m.add_command(label="Vendor…", command=lambda: self._edit_vendor(p, i["vendor"]))
-            kind = tk.Menu(m, tearoff=0)
+            kind = FlatMenu(m, tearoff=0)
             kind.add_command(label="Effect", command=lambda: self._set(p, kind="fx"))
             kind.add_command(label="Instrument", command=lambda: self._set(p, kind="instrument"))
             m.add_cascade(label="Type", menu=kind)
-            fm = tk.Menu(m, tearoff=0)
+            fm = FlatMenu(m, tearoff=0)
             for g in sorted(self.db.data["folders"], key=str.lower):
                 fm.add_command(label=g, command=lambda g=g: self._move(p, g))
             if self.db.data["folders"]:
