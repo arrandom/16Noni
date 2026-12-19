@@ -415,14 +415,107 @@ class Engine:
             self.recording = False
 
     def undo_last_take(self):
+        """Undoes the last take (or auto-punch pass), or the last bounce."""
         if not self.undo or self.recording:
             return False
         with self.lock:
-            for k, start, old in reversed(self.undo):
-                self.tracks[k].tape.write(start, old)
+            for item in reversed(self.undo):
+                if isinstance(item, dict):
+                    self._unbounce(item)
+                else:
+                    k, start, old = item
+                    self.tracks[k].tape.write(start, old)
             self.undo = []
         self.dirty = True
         return True
+
+    # ------------------------------------------------------------------ bounce
+    BOUNCE_BLOCK = 4096
+    BOUNCE_TAIL_MAX = 30.0    # seconds of effect tail kept after the audio, at most
+    BOUNCE_QUIET = 1e-5       # -100 dB: below this for half a second, the tail is over
+
+    def bounce_track(self, k, progress=None, cancel=None):
+        """Prints a track's active inserts onto its own tape, to free the CPU they use: the
+        audio is replaced by what comes out of the inserts (pan included, fader and tape
+        character not, as those still apply on playback), the pan goes to the centre, and
+        the inserts stay in place, bypassed, to be used again. Done offline, effect tails
+        included. Undo last take brings everything back. Returns False if there was
+        nothing to print or it was cancelled."""
+        tr = self.tracks[k]
+        if tr.tape.length == 0 or not self.fx_active(tr.fx):
+            return False
+        self.stop()
+        self.rendering = True
+        self.reset_fx()
+        try:
+            y = self._render_track(tr, progress, cancel)
+        finally:
+            self.reset_fx()
+            self.rendering = False
+        if y is None:
+            return False
+        with self.lock:
+            old = tr.tape.to_array()
+            self.undo = [dict(track=k, audio=old.T if old.ndim == 2 else old, pan=tr.pan,
+                              bypass=[(s, s.bypass) for s in tr.fx if s is not None])]
+            tr.tape.clear()
+            tr.tape.write(0, y)
+            tr.pan = 0.0
+            for s in tr.fx:
+                if s is not None and s.active:
+                    s.bypass = True
+        self.dirty = True
+        return True
+
+    def _unbounce(self, b):
+        tr = self.tracks[b["track"]]
+        tr.tape.clear()
+        tr.tape.write(0, b["audio"])
+        tr.pan = b["pan"]
+        for s, bypass in b["bypass"]:
+            if s in tr.fx:          # unless it was removed in the meantime
+                s.bypass = bypass
+
+    def _render_track(self, tr, progress=None, cancel=None):
+        """The track through its inserts, as playback feeds them (panned), the inserts'
+        delay taken out, the tail kept until it dies away. (n,) for a mono result, else (2, n)."""
+        n, sr, block = tr.tape.length, self.sr, self.BOUNCE_BLOCK
+        lat = self.chain_latency(tr.fx)
+        a = (tr.pan + 1.0) * math.pi / 4
+        stereo = tr.tape.stereo
+        gl = F32(1.0 if tr.pan <= 0 else 1.0 - tr.pan)
+        gr = F32(1.0 if tr.pan >= 0 else 1.0 + tr.pan)
+        need = n + lat
+        limit = need + int(self.BOUNCE_TAIL_MAX * sr)
+        quiet_for = int(0.5 * sr)
+        outs, pos, quiet = [], 0, 0
+        while True:
+            if cancel is not None and cancel():
+                return None
+            sig = tr.tape.read(pos, block)        # zeros past the end: the tail rings out
+            if stereo:
+                x = np.stack([sig[0] * gl, sig[1] * gr])
+            else:
+                x = np.stack([sig * F32(math.cos(a)), sig * F32(math.sin(a))])
+            y = self._run_fx(tr.fx, x)
+            if y.shape[0] == 1:
+                y = np.vstack([y, y])
+            outs.append(y[:2])
+            pos += block
+            if pos >= need:
+                quiet = quiet + block if float(np.abs(y).max()) < self.BOUNCE_QUIET else 0
+                if quiet >= quiet_for or pos >= limit:
+                    break
+            if progress is not None:
+                progress(min(1.0, pos / need))
+        out = np.concatenate(outs, axis=1)[:, lat:]
+        loud = np.flatnonzero(np.abs(out).max(axis=0) >= self.BOUNCE_QUIET)
+        out = np.ascontiguousarray(out[:, :max(n, loud[-1] + 1 if loud.size else 0)], dtype=F32)
+        if np.array_equal(out[0], out[1]):
+            # the same on both sides: a mono track, which playback (centre pan) sends to
+            # each side at cos(pi/4); give that back so the level stays the same
+            return out[0] * F32(math.sqrt(2.0))
+        return out
 
     def content_seconds(self):
         n = max((t.tape.length for t in self.tracks), default=0)

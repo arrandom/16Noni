@@ -240,6 +240,9 @@ class Strip(tk.Frame):
         menu.add_command(label="Rename", command=lambda: (self.name.focus_set(), self.name.select_range(0, "end")))
         menu.add_command(label="Import WAV at playhead…", command=lambda: app.import_wav(idx))
         menu.add_command(label="Export track (WAV, FLAC or MP3)…", command=lambda: app.export_track(idx))
+        menu.add_command(label="Bounce: print the inserts onto the track (frees CPU)…",
+                         command=lambda: app.bounce_track(idx),
+                         state="normal" if app.engine.fx_active(self.tr.fx) and self.tr.tape.length else "disabled")
         menu.add_separator()
         app.chain_menu_items(menu, self.tr.fx, "fx", f"Track {idx + 1}")
         if app.engine.pre_enabled:
@@ -1342,7 +1345,9 @@ class App:
         if self.engine.recording:
             self.flash_status("Stop recording before undoing.")
         elif self.engine.undo_last_take():
-            self.flash_status("Last take undone.")
+            for s in self.strips:          # a bounce undone brings its pan back
+                s.pan.set(s.tr.pan)
+            self.flash_status("Undone.")
         else:
             self.flash_status("Nothing to undo.")
 
@@ -1802,6 +1807,37 @@ class App:
                 messagebox.showerror(APP, f"Export failed:\n{ex}")
                 return
             self.flash_status(f"Track exported: {p}")
+
+    def bounce_track(self, k):
+        """Prints a track's inserts onto its own tape (see Engine.bounce_track)."""
+        e = self.engine
+        tr = e.tracks[k]
+        if tr.tape.length == 0:
+            messagebox.showinfo(APP, "The track is empty.")
+            return
+        if not e.fx_active(tr.fx):
+            messagebox.showinfo(APP, f"Track {k + 1} has no active inserts to print.")
+            return
+        names = ", ".join(s.name for s in tr.fx if s is not None and s.active)
+        if not messagebox.askyesno(APP, f"Print the inserts of track {k + 1} ({names}) onto its tape?\n\n"
+                                        "Its audio is replaced by what comes out of them, effect tails "
+                                        "included. The pan is printed too and goes to the centre; the fader "
+                                        "and the tape character still apply on playback.\n\n"
+                                        "The inserts stay on the track, bypassed: they use no CPU and can be "
+                                        "switched back on.\n\nUNDO TAKE brings everything back (until the "
+                                        "next take or bounce)."):
+            return
+
+        def done(ok, err):
+            self.strips[k].pan.set(tr.pan)
+            if err:
+                messagebox.showerror(APP, f"Bounce failed:\n{err}")
+            elif ok:
+                self.flash_status(f"Track {k + 1} bounced: its inserts are printed and bypassed "
+                                  "(UNDO TAKE to go back).")
+
+        dialogs.progress_window(self, "Bouncing…", f"Printing the inserts of {tr.name}…",
+                                lambda progress, cancel: e.bounce_track(k, progress, cancel), done)
 
     def clear_track(self, k):
         if messagebox.askyesno(APP, f"Erase all audio on track {k + 1}?\nThis cannot be undone."):

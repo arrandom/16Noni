@@ -129,6 +129,12 @@ sit before the fader).
   One at a time: opening another plug-in closes the previous window.
 
 ## Latency
+- **Bounce** (right-click a track number → *Bounce: print the inserts onto the track*): to
+  free the CPU a track's plug-ins use, their sound is printed onto the same track, offline,
+  effect tails included, and the inserts stay on it bypassed (switch them back on to use them
+  again). The pan is printed too and goes to the centre; the fader and the tape character
+  still apply on playback. It stays on the same track — 16 tracks remain 16 — and
+  *UNDO TAKE* brings everything back until the next take or bounce.
 - **Plug-in delay compensation:** plug-ins that report latency (linear-phase EQs, look-ahead
   limiters…) are compensated automatically: the tape is read ahead by that amount, so every
   track stays aligned. Master insert latency is added to the recording offset.
