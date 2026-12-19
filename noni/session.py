@@ -12,6 +12,7 @@ import numpy as np
 
 import fx as fxmod
 import wavio
+from tapestore import TapeTrack
 
 VERSION = 4
 _BAD_CHARS = '\\/:*?"<>|'
@@ -21,6 +22,18 @@ def track_file_name(idx, name):
     """'01 Guitar.wav': the track number keeps the files in order and unique."""
     safe = "".join(ch for ch in name if ch not in _BAD_CHARS).strip() or f"Track {idx + 1}"
     return f"{idx + 1:02d} {safe}.wav"
+
+
+def original_file_name(idx, name):
+    """'01 Guitar - original.wav': the audio a frozen track had before it was frozen."""
+    return track_file_name(idx, name)[:-4] + " - original.wav"
+
+
+def frozen_doc(tr, file):
+    """What a session keeps about a frozen track (None if it is not), its original audio in file."""
+    if tr.frozen is None:
+        return None
+    return dict(file=file, pan=tr.frozen["pan"], bypass=list(tr.frozen["bypass"]))
 
 
 def _slots_doc(slots):
@@ -63,7 +76,7 @@ def save_session(engine, path):
     """Writes path (.16n) and the audio of every recorded track in <its folder>/Tracks."""
     folder = os.path.join(os.path.dirname(os.path.abspath(path)), "Tracks")
     os.makedirs(folder, exist_ok=True)
-    files, written = [], set()
+    files, frozen, written = [], [], set()
     for tr in engine.tracks:
         fname = None
         if tr.tape.length > 0:
@@ -72,10 +85,18 @@ def save_session(engine, path):
             fname = "Tracks/" + base
             written.add(base.lower())
         files.append(fname)
+        orig = None
+        if tr.frozen is not None:
+            base = original_file_name(tr.idx, tr.name)
+            wavio.write_wav(os.path.join(folder, base), tr.frozen["tape"].to_array(), engine.sr, bits=32)
+            orig = frozen_doc(tr, "Tracks/" + base)
+            written.add(base.lower())
+        frozen.append(orig)
     _remove_stale(folder, written, len(engine.tracks))
     doc = settings_doc(engine)
-    for td, fname in zip(doc["tracks"], files):
+    for td, fname, fz in zip(doc["tracks"], files, frozen):
         td["file"] = fname
+        td["frozen"] = fz
     doc.update(sr=engine.sr, loop=engine.loop, punch=engine.punch, loc_a=engine.loc_a, loc_b=engine.loc_b)
     _write_json(path, doc)
     engine.dirty = False
@@ -209,6 +230,18 @@ def apply_doc(engine, doc, root, vst_loader=None, inst_loader=None, keep_audio=F
                 tr.tape.write(0, wav_to_tape(x, fsr, engine.sr))
             except Exception as e:
                 warnings.append(f"{tr.name}: {e}")
+        fz = td.get("frozen")
+        if isinstance(fz, dict) and fz.get("file") and not keep_audio and tr.tape.length:
+            try:
+                x, fsr = wavio.read_wav(audio_path(root, fz["file"]))
+                orig = TapeTrack()
+                orig.write(0, wav_to_tape(x, fsr, engine.sr))
+                byp = fz.get("bypass")
+                byp = (list(byp) if isinstance(byp, list) else []) + [None] * fxmod.MAX_SLOTS
+                tr.frozen = dict(tape=orig, pan=_num(fz.get("pan"), -1, 1, 0.0),
+                                 bypass=[None if b is None else bool(b) for b in byp[:fxmod.MAX_SLOTS]])
+            except Exception as e:
+                warnings.append(f"{tr.name}, audio before freezing: {e} (the track stays as printed)")
     master_fx = [None] * fxmod.MAX_SLOTS
     _load_slots(master_fx, doc.get("master_fx"), vst_loader, warnings, "Master, insert")
 

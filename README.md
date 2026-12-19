@@ -129,12 +129,15 @@ sit before the fader).
   One at a time: opening another plug-in closes the previous window.
 
 ## Latency
-- **Bounce** (right-click a track number → *Bounce: print the inserts onto the track*): to
-  free the CPU a track's plug-ins use, their sound is printed onto the same track, offline,
-  effect tails included, and the inserts stay on it bypassed (switch them back on to use them
-  again). The pan is printed too and goes to the centre; the fader and the tape character
-  still apply on playback. It stays on the same track — 16 tracks remain 16 — and
-  *UNDO TAKE* brings everything back until the next take or bounce.
+- **Freeze** (right-click a track number → *Freeze*): to free the CPU a track's plug-ins
+  use, their sound is printed onto the same track, offline, effect tails included, and they
+  are switched off. The pan is printed too and goes to the centre; the fader and the tape
+  character still apply on playback. A frozen track shows ❄ on its number and its inserts.
+  While frozen its inserts are locked and it cannot record, so freezing is never a way to
+  get more than four effects on a track — or more than 16 tracks. *Unfreeze* (same menu)
+  brings back the original audio, pan and inserts at any time: the original is kept, also
+  in the saved session (`NN Name - original.wav`). Loading a preset unfreezes every track,
+  since it replaces the inserts.
 - **Plug-in delay compensation:** plug-ins that report latency (linear-phase EQs, look-ahead
   limiters…) are compensated automatically: the tape is read ahead by that amount, so every
   track stays aligned. Master insert latency is added to the recording offset.

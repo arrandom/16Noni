@@ -375,13 +375,13 @@ class PrerollPunchTest(unittest.TestCase):
 
 
 
-class BounceTest(unittest.TestCase):
+class FreezeTest(unittest.TestCase):
     def engine(self, pan=0.0, stereo=False, chain=None):
         e = quiet_engine()
         tr = e.tracks[2]
         x = sine(330, 6 * N)
         # after some silence: live PDC skips the first samples of a delaying chain when the
-        # tape starts (they are read ahead); the comparison is about the bounce, not that
+        # tape starts (they are read ahead); the comparison is about the freeze, not that
         tr.tape.write(200, np.stack([x, 0.5 * x]) if stereo else x)
         tr.pan = pan
         tr.fx[0] = fake_slot(FakeEcho(3 * N + 17))
@@ -401,9 +401,10 @@ class BounceTest(unittest.TestCase):
     def check_sounds_the_same(self, **kw):
         e, tr = self.engine(**kw)
         before = self.heard(e)
-        self.assertTrue(e.bounce_track(2))
+        self.assertTrue(e.freeze_track(2))
+        self.assertIsNotNone(tr.frozen)
         self.assertEqual(tr.pan, 0.0)
-        self.assertTrue(all(s.bypass for s in tr.fx if s is not None))   # kept, bypassed
+        self.assertTrue(all(s.bypass for s in tr.fx if s is not None))
         self.assertEqual(e.chain_latency(tr.fx), 0)
         np.testing.assert_allclose(self.heard(e), before, atol=2e-6)
         return e, tr
@@ -426,44 +427,84 @@ class BounceTest(unittest.TestCase):
 
     def test_tail_stops_once_it_has_died_away(self):
         e, tr = self.engine()
-        e.bounce_track(2)
+        e.freeze_track(2)
         self.assertLess(tr.tape.length, 200 + 6 * N + 2 * (3 * N + 17) + 100 + e.sr)
 
-    def test_undo_brings_back_audio_pan_and_inserts(self):
+    def test_unfreeze_brings_back_audio_pan_and_inserts_as_they_were(self):
         e, tr = self.engine(pan=0.4)
-        audio = tr.tape.to_array().copy()
-        e.bounce_track(2)
-        self.assertTrue(e.undo_last_take())
-        np.testing.assert_array_equal(tr.tape.to_array(), audio)
+        tr.fx[2] = fake_slot(FakeDelay(5))
+        tr.fx[2].bypass = True                 # was already off: stays off
+        original = tr.tape
+        before = self.heard(e)
+        e.freeze_track(2)
+        self.assertTrue(e.unfreeze_track(2))
+        self.assertIs(tr.tape, original)
+        self.assertIsNone(tr.frozen)
         self.assertEqual(tr.pan, 0.4)
-        self.assertFalse(any(s.bypass for s in tr.fx if s is not None))
+        self.assertEqual([s.bypass for s in tr.fx[:3]], [False, False, True])
+        np.testing.assert_allclose(self.heard(e), before, atol=1e-6)
+        self.assertFalse(e.unfreeze_track(2))
+
+    def test_frozen_track_cannot_be_frozen_again_or_record(self):
+        e, tr = self.engine()
+        tr.armed = True
+        e.freeze_track(2)
+        self.assertFalse(tr.armed)
+        printed = tr.tape.to_array().copy()
+        for s in tr.fx:                      # even with its inserts on again, no second print
+            if s is not None:
+                s.bypass = False
+        self.assertFalse(e.freeze_track(2))
+        np.testing.assert_array_equal(tr.tape.to_array(), printed)
+
+    def test_frozen_track_lookup(self):
+        e, tr = self.engine()
+        self.assertIsNone(e.frozen_track(tr.fx))
+        e.freeze_track(2)
+        self.assertIs(e.frozen_track(tr.fx), tr)
+        self.assertIs(e.frozen_track(tr.fx[1]), tr)
+        self.assertIsNone(e.frozen_track(e.tracks[0].fx))
+        self.assertIsNone(e.frozen_track(None))
+
+    def test_freeze_clears_the_take_undo(self):
+        e, tr = self.engine()
+        e.undo = [(2, 0, np.zeros(10, F32))]
+        e.freeze_track(2)
         self.assertFalse(e.undo_last_take())
 
-    def test_a_take_after_the_bounce_replaces_its_undo(self):
+    def test_erase_unfreezes(self):
         e, tr = self.engine()
-        e.bounce_track(2)
-        e.tracks[0].armed = True
-        e.record()
-        e.process(np.zeros((N, 2), F32), N)
-        e.stop()
-        e.undo_last_take()
-        self.assertTrue(all(s.bypass for s in tr.fx if s is not None))    # the bounce stays
+        e.freeze_track(2)
+        e.clear_track(2)
+        self.assertIsNone(tr.frozen)
+        self.assertEqual(tr.tape.length, 0)
+        self.assertFalse(any(s.bypass for s in tr.fx if s is not None))
+
+    def test_a_preset_gives_the_original_audio_back(self):
+        e, tr = self.engine()
+        original = tr.tape
+        e.freeze_track(2)
+        e.install(e.new_tracks(), [None] * fx.MAX_SLOTS, {}, keep_audio=True)
+        self.assertIs(e.tracks[2].tape, original)
+        self.assertIsNone(e.tracks[2].frozen)
 
     def test_nothing_to_print(self):
         e, tr = self.engine()
         for s in tr.fx:
             if s is not None:
                 s.bypass = True
-        self.assertFalse(e.bounce_track(2))
-        self.assertFalse(e.bounce_track(5))                              # empty track
+        self.assertFalse(e.freeze_track(2))
+        self.assertFalse(e.freeze_track(5))                              # empty track
 
     def test_cancel_changes_nothing(self):
         e, tr = self.engine()
-        audio = tr.tape.to_array().copy()
-        self.assertFalse(e.bounce_track(2, cancel=lambda: True))
-        np.testing.assert_array_equal(tr.tape.to_array(), audio)
+        audio = tr.tape
+        self.assertFalse(e.freeze_track(2, cancel=lambda: True))
+        self.assertIs(tr.tape, audio)
+        self.assertIsNone(tr.frozen)
         self.assertFalse(any(s.bypass for s in tr.fx if s is not None))
         self.assertFalse(e.rendering)
+
 
 class MixerTest(unittest.TestCase):
     def setUp(self):

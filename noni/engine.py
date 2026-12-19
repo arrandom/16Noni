@@ -55,6 +55,7 @@ class Track:
         self.fx = [None] * fxmod.MAX_SLOTS
         self.pre = [None] * PRE_SLOTS    # pre-record inserts: printed on the tape (amp sims...)
         self.fx_quiet = 0.0              # seconds the insert chain has been silent (auto-bypass)
+        self.frozen = None               # frozen (see Engine.freeze_track): the original tape, pan, bypass states
         self.peak = 0.0
 
     @property
@@ -415,34 +416,37 @@ class Engine:
             self.recording = False
 
     def undo_last_take(self):
-        """Undoes the last take (or auto-punch pass), or the last bounce."""
         if not self.undo or self.recording:
             return False
         with self.lock:
-            for item in reversed(self.undo):
-                if isinstance(item, dict):
-                    self._unbounce(item)
-                else:
-                    k, start, old = item
-                    self.tracks[k].tape.write(start, old)
+            for k, start, old in reversed(self.undo):
+                self.tracks[k].tape.write(start, old)
             self.undo = []
         self.dirty = True
         return True
 
-    # ------------------------------------------------------------------ bounce
+    # ------------------------------------------------------------------ freeze
     BOUNCE_BLOCK = 4096
     BOUNCE_TAIL_MAX = 30.0    # seconds of effect tail kept after the audio, at most
     BOUNCE_QUIET = 1e-5       # -100 dB: below this for half a second, the tail is over
 
-    def bounce_track(self, k, progress=None, cancel=None):
-        """Prints a track's active inserts onto its own tape, to free the CPU they use: the
-        audio is replaced by what comes out of the inserts (pan included, fader and tape
-        character not, as those still apply on playback), the pan goes to the centre, and
-        the inserts stay in place, bypassed, to be used again. Done offline, effect tails
-        included. Undo last take brings everything back. Returns False if there was
-        nothing to print or it was cancelled."""
+    def frozen_track(self, what):
+        """The frozen track whose inserts these are (an insert chain, or one insert), or None."""
+        for tr in self.tracks:
+            if tr.frozen is not None and (what is tr.fx or any(what is s for s in tr.fx if s is not None)):
+                return tr
+        return None
+
+    def freeze_track(self, k, progress=None, cancel=None):
+        """Freezes a track to free the CPU its inserts use: it plays its audio as printed
+        through its active inserts (pan included; fader and tape character not, as those
+        still apply on playback), the pan goes to the centre and the inserts are bypassed.
+        The original audio is kept: unfreeze_track brings everything back. While frozen the
+        inserts cannot be changed and the track cannot record, so a track never sounds like
+        more than its own audio through at most MAX_SLOTS inserts. Rendered offline, effect
+        tails included. Returns False if there was nothing to print or it was cancelled."""
         tr = self.tracks[k]
-        if tr.tape.length == 0 or not self.fx_active(tr.fx):
+        if tr.frozen is not None or tr.tape.length == 0 or not self.fx_active(tr.fx):
             return False
         self.stop()
         self.rendering = True
@@ -454,27 +458,36 @@ class Engine:
             self.rendering = False
         if y is None:
             return False
+        printed = TapeTrack()
+        printed.write(0, y)
         with self.lock:
-            old = tr.tape.to_array()
-            self.undo = [dict(track=k, audio=old.T if old.ndim == 2 else old, pan=tr.pan,
-                              bypass=[(s, s.bypass) for s in tr.fx if s is not None])]
-            tr.tape.clear()
-            tr.tape.write(0, y)
+            tr.frozen = dict(tape=tr.tape, pan=tr.pan, bypass=[None if s is None else s.bypass for s in tr.fx])
+            tr.tape = printed
             tr.pan = 0.0
+            tr.armed = False
             for s in tr.fx:
-                if s is not None and s.active:
+                if s is not None:
                     s.bypass = True
+            self.undo = []          # earlier takes are inside the printed audio now
         self.dirty = True
         return True
 
-    def _unbounce(self, b):
-        tr = self.tracks[b["track"]]
-        tr.tape.clear()
-        tr.tape.write(0, b["audio"])
-        tr.pan = b["pan"]
-        for s, bypass in b["bypass"]:
-            if s in tr.fx:          # unless it was removed in the meantime
-                s.bypass = bypass
+    def unfreeze_track(self, k):
+        """Gives a frozen track back its original audio, pan and inserts."""
+        tr = self.tracks[k]
+        f = tr.frozen
+        if f is None:
+            return False
+        self.stop()
+        with self.lock:
+            tr.tape, tr.pan, tr.frozen = f["tape"], f["pan"], None
+            for s, bypass in zip(tr.fx, f["bypass"]):
+                if s is not None and bypass is not None:
+                    s.bypass = bypass
+                    s.error = None
+            self.undo = []
+        self.dirty = True
+        return True
 
     def _render_track(self, tr, progress=None, cancel=None):
         """The track through its inserts, as playback feeds them (panned), the inserts'
@@ -998,9 +1011,10 @@ class Engine:
         or a preset being loaded). keep_audio: the tracks keep the tape they had."""
         self.stop()
         with self.lock:
-            if keep_audio:
+            if keep_audio:      # a preset: frozen tracks get their original audio back
                 for new, old in zip(tracks, self.tracks):
-                    new.tape, new.var = old.tape, old.var
+                    new.tape = old.tape if old.frozen is None else old.frozen["tape"]
+                    new.var = old.var
             self.tracks = tracks
             self.master_fx = master_fx
             for k, v in values.get("tape", {}).items():
@@ -1025,6 +1039,8 @@ class Engine:
         self.dirty = True
 
     def clear_track(self, k):
+        """Erases a track's audio (a frozen track: both versions, and it is no longer frozen)."""
+        self.unfreeze_track(k)
         with self.lock:
             self.tracks[k].tape.clear()
         self.dirty = True

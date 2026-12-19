@@ -110,12 +110,15 @@ class FxSlotButton(tk.Label):
         if self._shown == "hl":  # drop-target highlight while dragging
             return
         s = self.slot
-        key = None if s is None else (id(s), s.bypass, s.error, s.idle or s.eco_bypass)
+        frozen = s is not None and s.bypass and self.app.engine.frozen_track(s) is not None
+        key = None if s is None else (id(s), s.bypass, s.error, s.idle or s.eco_bypass, frozen)
         if key == self._shown:
             return
         self._shown = key
         if s is None:
             self.configure(text=self.empty, bg=C["black"], fg=C["dim"])
+        elif frozen:  # printed on the frozen track: locked until it is unfrozen
+            self.configure(text="❄ " + s.short, bg=C["black"], fg=C["blue"])
         elif s.error:
             self.configure(text="⚠ " + s.short, bg=C["black"], fg=C["red"])
         elif s.bypass:
@@ -170,6 +173,7 @@ class Strip(tk.Frame):
         tr = self.tr
 
         self.num = tk.Label(self, text=str(idx + 1), bg=C["panel"], fg=C["amber"], font=(FONT, 10, "bold"))
+        self._frozen_shown = False
         self.num.pack(fill="x")
         self.name_var = tk.StringVar(value=tr.name)
         self.name = tk.Entry(self, textvariable=self.name_var, width=8, justify="center", bg=C["black"],
@@ -238,11 +242,15 @@ class Strip(tk.Frame):
         app, idx = self.app, self.idx
         menu = tk.Menu(self, tearoff=0)
         menu.add_command(label="Rename", command=lambda: (self.name.focus_set(), self.name.select_range(0, "end")))
-        menu.add_command(label="Import WAV at playhead…", command=lambda: app.import_wav(idx))
+        frozen = self.tr.frozen is not None
+        menu.add_command(label="Import WAV at playhead…", command=lambda: app.import_wav(idx),
+                         state="disabled" if frozen else "normal")
         menu.add_command(label="Export track (WAV, FLAC or MP3)…", command=lambda: app.export_track(idx))
-        menu.add_command(label="Bounce: print the inserts onto the track (frees CPU)…",
-                         command=lambda: app.bounce_track(idx),
-                         state="normal" if app.engine.fx_active(self.tr.fx) and self.tr.tape.length else "disabled")
+        if frozen:
+            menu.add_command(label="Unfreeze (original audio and inserts back)", command=lambda: app.unfreeze_track(idx))
+        else:
+            menu.add_command(label="Freeze: print the inserts (frees CPU)…", command=lambda: app.freeze_track(idx),
+                             state="normal" if app.engine.fx_active(self.tr.fx) and self.tr.tape.length else "disabled")
         menu.add_separator()
         app.chain_menu_items(menu, self.tr.fx, "fx", f"Track {idx + 1}")
         if app.engine.pre_enabled:
@@ -289,6 +297,9 @@ class Strip(tk.Frame):
 
     def _arm(self):
         tr = self.tr
+        if tr.frozen is not None:
+            self.app.flash_status(f"Track {self.idx + 1} is frozen: unfreeze it to record on it (right-click its number).")
+            return
         if tr.source == "midi":
             if tr.inst[0] is None and not tr.armed:
                 self.app.flash_status("Load an instrument on this MIDI track first (the ♪ slot).")
@@ -350,6 +361,10 @@ class Strip(tk.Frame):
 
     def tick(self, blink):
         tr = self.tr
+        fz = tr.frozen is not None
+        if fz != self._frozen_shown:
+            self._frozen_shown = fz
+            self.num.configure(text=f"❄{self.idx + 1}" if fz else str(self.idx + 1), fg=C["blue"] if fz else C["amber"])
         self.arm.set_on(tr.armed and (blink or not self.app.engine.recording))
         self.mute.set_on(tr.mute)
         self.solo.set_on(tr.solo)
@@ -1345,9 +1360,7 @@ class App:
         if self.engine.recording:
             self.flash_status("Stop recording before undoing.")
         elif self.engine.undo_last_take():
-            for s in self.strips:          # a bounce undone brings its pan back
-                s.pan.set(s.tr.pan)
-            self.flash_status("Undone.")
+            self.flash_status("Last take undone.")
         else:
             self.flash_status("Nothing to undo.")
 
@@ -1374,6 +1387,17 @@ class App:
             self._paste_item(m, btn)
             m.add_separator()
             m.add_command(label="Remove", command=lambda: self.remove_fx(slots, i))
+            m.tk_popup(ev.x_root, ev.y_root)
+            return
+        ftr = self.engine.frozen_track(slots)
+        if ftr is not None:
+            m.add_command(label=f"Track {ftr.idx + 1} is frozen: its inserts are printed", state="disabled")
+            m.add_command(label="Unfreeze track (original audio and inserts back)",
+                          command=lambda: self.unfreeze_track(ftr.idx))
+            m.add_separator()
+            if s is not None:
+                m.add_command(label="Copy", command=lambda: self.copy_fx(btn))
+            self.chain_menu_items(m, slots, btn.chain, btn.owner.replace(" pre-record", ""))
             m.tk_popup(ev.x_root, ev.y_root)
             return
         add = tk.Menu(m, tearoff=0)
@@ -1424,7 +1448,8 @@ class App:
                 label = label[:58] + "…)"
         else:
             label = f"Paste {what}"
-        m.add_command(label=label, state="normal" if clip is not None else "disabled",
+        locked = self.engine.frozen_track(slots) is not None
+        m.add_command(label=label, state="normal" if clip is not None and not locked else "disabled",
                       command=lambda: self.paste_chain(slots, kind, owner))
 
     def copy_fx(self, btn, quiet=False):
@@ -1499,6 +1524,9 @@ class App:
         if clip is None:
             return
 
+        if self._frozen_refusal(slots):
+            return
+
         def done(out):
             out = (list(out) + [None] * len(slots))[:len(slots)]
             for s in slots:
@@ -1523,8 +1551,18 @@ class App:
                 bt._shown = ("stale",)
                 bt.refresh()
 
+    def _frozen_refusal(self, what):
+        """True (and says why) when what (an insert chain or an insert) is on a frozen track."""
+        tr = self.engine.frozen_track(what)
+        if tr is None:
+            return False
+        self.flash_status(f"Track {tr.idx + 1} is frozen: unfreeze it to change its inserts (right-click its number).")
+        return True
+
     def _place_fx(self, btn, slot):
         slots = btn.get_slots()
+        if self._frozen_refusal(slots):
+            return
         old = slots[btn.i]
         self._close_fx_window(old)
         with self.engine.lock:
@@ -1542,11 +1580,15 @@ class App:
         self.open_fx_editor(btn)
 
     def toggle_bypass(self, s):
+        if self._frozen_refusal(s):
+            return
         s.bypass = not s.bypass
         s.error = None
         self.engine.dirty = True
 
     def move_fx(self, slots, i, d):
+        if self._frozen_refusal(slots):
+            return
         with self.engine.lock:
             slots[i], slots[i + d] = slots[i + d], slots[i]
         self.engine.dirty = True
@@ -1585,6 +1627,9 @@ class App:
             return
         a, b = src.get_slots(), tgt.get_slots()
         i, j = src.i, tgt.i
+        if self._frozen_refusal(b) or (a is not b and b[j] is not None and self._frozen_refusal(a)) \
+                or (a is b and self._frozen_refusal(a)):
+            return
         if a is not b and b[j] is None:
             self.copy_fx(src, quiet=True)
             self.paste_fx(tgt)
@@ -1595,6 +1640,8 @@ class App:
         self._refresh_slots()
 
     def remove_fx(self, slots, i):
+        if self._frozen_refusal(slots):
+            return
         self._close_fx_window(slots[i])
         with self.engine.lock:
             slots[i] = None
@@ -1733,7 +1780,7 @@ class App:
 
     def open_fx_editor(self, btn):
         s = btn.slot
-        if s is None:
+        if s is None or self._frozen_refusal(s):
             return
         if s.kind in ("vst3", "instrument"):
             self.mt.close_editor()
@@ -1770,6 +1817,9 @@ class App:
 
     # ------------------------------------------------------------ tracks/files
     def import_wav(self, k):
+        if self.engine.tracks[k].frozen is not None:
+            self.flash_status(f"Track {k + 1} is frozen: unfreeze it first.")
+            return
         p = filedialog.askopenfilename(title="Import WAV", filetypes=[("WAV files", "*.wav"), ("All", "*.*")])
         if not p:
             return
@@ -1808,10 +1858,12 @@ class App:
                 return
             self.flash_status(f"Track exported: {p}")
 
-    def bounce_track(self, k):
-        """Prints a track's inserts onto its own tape (see Engine.bounce_track)."""
+    def freeze_track(self, k):
+        """Freezes a track: its inserts printed, the original kept (see Engine.freeze_track)."""
         e = self.engine
         tr = e.tracks[k]
+        if tr.frozen is not None:
+            return
         if tr.tape.length == 0:
             messagebox.showinfo(APP, "The track is empty.")
             return
@@ -1819,28 +1871,39 @@ class App:
             messagebox.showinfo(APP, f"Track {k + 1} has no active inserts to print.")
             return
         names = ", ".join(s.name for s in tr.fx if s is not None and s.active)
-        if not messagebox.askyesno(APP, f"Print the inserts of track {k + 1} ({names}) onto its tape?\n\n"
-                                        "Its audio is replaced by what comes out of them, effect tails "
-                                        "included. The pan is printed too and goes to the centre; the fader "
-                                        "and the tape character still apply on playback.\n\n"
-                                        "The inserts stay on the track, bypassed: they use no CPU and can be "
-                                        "switched back on.\n\nUNDO TAKE brings everything back (until the "
-                                        "next take or bounce)."):
+        if not messagebox.askyesno(APP, f"Freeze track {k + 1}?\n\nIts inserts ({names}) are printed onto it, "
+                                        "effect tails included, and switched off, so they use no CPU. The pan is "
+                                        "printed too; the fader and the tape character still apply.\n\n"
+                                        "While it is frozen its inserts cannot be changed and it cannot record. "
+                                        "Unfreeze (right-click its number) brings back the original audio and "
+                                        "inserts at any time, also after saving."):
             return
+        for s in tr.fx:                       # its effect windows: nothing to edit while frozen
+            self._close_fx_window(s)
 
         def done(ok, err):
             self.strips[k].pan.set(tr.pan)
+            self._refresh_slots()
             if err:
-                messagebox.showerror(APP, f"Bounce failed:\n{err}")
+                messagebox.showerror(APP, f"Freeze failed:\n{err}")
             elif ok:
-                self.flash_status(f"Track {k + 1} bounced: its inserts are printed and bypassed "
-                                  "(UNDO TAKE to go back).")
+                self.flash_status(f"Track {k + 1} frozen: its inserts are printed and switched off.")
 
-        dialogs.progress_window(self, "Bouncing…", f"Printing the inserts of {tr.name}…",
-                                lambda progress, cancel: e.bounce_track(k, progress, cancel), done)
+        dialogs.progress_window(self, "Freezing…", f"Printing the inserts of {tr.name}…",
+                                lambda progress, cancel: e.freeze_track(k, progress, cancel), done)
+
+    def unfreeze_track(self, k):
+        if self.engine.recording:
+            self.flash_status("Stop recording first.")
+            return
+        if self.engine.unfreeze_track(k):
+            self.strips[k].pan.set(self.engine.tracks[k].pan)
+            self._refresh_slots()
+            self.flash_status(f"Track {k + 1} unfrozen: original audio and inserts are back.")
 
     def clear_track(self, k):
-        if messagebox.askyesno(APP, f"Erase all audio on track {k + 1}?\nThis cannot be undone."):
+        extra = "\n(It is frozen: its audio from before freezing goes too.)" if self.engine.tracks[k].frozen else ""
+        if messagebox.askyesno(APP, f"Erase all audio on track {k + 1}?\nThis cannot be undone.{extra}"):
             self.engine.clear_track(k)
 
     def export_stems(self, ext=".wav"):
@@ -2059,6 +2122,7 @@ class App:
         if not messagebox.askyesno(APP, f"Apply “{name}”?\n\nTrack names, inputs, mixer, inserts, tape and "
                                         "metronome settings are replaced. The recorded audio stays."):
             return
+        was_frozen = any(tr.frozen is not None for tr in self.engine.tracks)
         self._close_all_editors()
         self.root.configure(cursor="watch")
         self.root.update_idletasks()
@@ -2074,7 +2138,7 @@ class App:
         self.engine.dirty = True
         if not self.engine.pre_enabled and any(s for tr in self.engine.tracks for s in tr.pre):
             self.set_pre(True)
-        self.flash_status(f"Preset “{name}” applied.")
+        self.flash_status(f"Preset “{name}” applied." + (" Frozen tracks have their original audio back." if was_frozen else ""))
         if warns:
             messagebox.showwarning(APP, "Some items could not be loaded:\n" + "\n".join(warns))
 
