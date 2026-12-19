@@ -20,6 +20,7 @@ from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 
 import numpy as np
 
+import audioexport
 import autosave
 import desktop
 import fx
@@ -28,7 +29,6 @@ import midi
 import plugindb
 import plugintrust
 import session
-import wavio
 import winutil
 import theme
 import dialogs
@@ -239,7 +239,7 @@ class Strip(tk.Frame):
         menu = tk.Menu(self, tearoff=0)
         menu.add_command(label="Rename", command=lambda: (self.name.focus_set(), self.name.select_range(0, "end")))
         menu.add_command(label="Import WAV at playhead…", command=lambda: app.import_wav(idx))
-        menu.add_command(label="Export track as WAV…", command=lambda: app.export_track(idx))
+        menu.add_command(label="Export track (WAV, FLAC or MP3)…", command=lambda: app.export_track(idx))
         menu.add_separator()
         app.chain_menu_items(menu, self.tr.fx, "fx", f"Track {idx + 1}")
         if app.engine.pre_enabled:
@@ -529,8 +529,12 @@ class App:
         pm.configure(postcommand=lambda: self._fill_presets(pm))
         f.add_cascade(label="Session presets", menu=pm)
         f.add_separator()
-        f.add_command(label="Export mixdown (stereo WAV)…", command=self.export_mix, accelerator=self._hint("export"))
-        f.add_command(label="Export all tracks (stems)…", command=self.export_stems)
+        f.add_command(label="Export mixdown (WAV, FLAC or MP3)…", command=self.export_mix,
+                      accelerator=self._hint("export"))
+        stems = tk.Menu(f, tearoff=0)
+        for ext in audioexport.STEM_FORMATS:
+            stems.add_command(label=audioexport.FORMATS[ext] + "…", command=lambda x=ext: self.export_stems(x))
+        f.add_cascade(label="Export all tracks (stems)", menu=stems)
         f.add_separator()
         f.add_command(label="Quit", command=self.quit)
         m.add_cascade(label="File", menu=f)
@@ -1770,22 +1774,41 @@ class App:
         except Exception as ex:
             messagebox.showerror(APP, f"Import failed:\n{ex}")
 
+    def _ask_export_path(self, title, name):
+        """Save dialog for an export: WAV, FLAC or MP3, the last format used first."""
+        last = self.cfg.get("export_format", ".wav")
+        last = last if last in audioexport.FORMATS else ".wav"
+        chosen = tk.StringVar(self.root)
+        p = filedialog.asksaveasfilename(title=title, defaultextension=last, initialfile=name + last,
+                                         filetypes=audioexport.filetypes(last), typevariable=chosen)
+        if not p:
+            return None
+        by_name = {label: ext for ext, label in audioexport.FORMATS.items()}
+        p = audioexport.with_extension(p, by_name.get(chosen.get(), last))
+        self.cfg["export_format"] = audioexport.extension(p)
+        self.save_cfg()
+        return p
+
     def export_track(self, k):
         tr = self.engine.tracks[k]
         if tr.tape.length == 0:
             messagebox.showinfo(APP, "The track is empty.")
             return
-        p = filedialog.asksaveasfilename(title="Export track", defaultextension=".wav",
-                                         initialfile=f"{k + 1:02d} {tr.name}.wav", filetypes=[("WAV", "*.wav")])
+        p = self._ask_export_path("Export track", f"{k + 1:02d} {tr.name}")
         if p:
-            wavio.write_wav(p, tr.tape.to_array(), self.engine.sr, 24)
+            try:
+                audioexport.write(p, tr.tape.to_array(), self.engine.sr)
+            except Exception as ex:
+                messagebox.showerror(APP, f"Export failed:\n{ex}")
+                return
             self.flash_status(f"Track exported: {p}")
 
     def clear_track(self, k):
         if messagebox.askyesno(APP, f"Erase all audio on track {k + 1}?\nThis cannot be undone."):
             self.engine.clear_track(k)
 
-    def export_stems(self):
+    def export_stems(self, ext=".wav"):
+        """One file per recorded track, raw audio (WAV or FLAC: MP3 would shift them)."""
         e = self.engine
         if e.content_seconds() == 0:
             messagebox.showinfo(APP, "The tape is empty.")
@@ -1797,7 +1820,11 @@ class App:
         for tr in e.tracks:
             if tr.tape.length:
                 safe = "".join(ch for ch in tr.name if ch not in '\\/:*?"<>|')
-                wavio.write_wav(os.path.join(d, f"{tr.idx + 1:02d} {safe}.wav"), tr.tape.to_array(), e.sr, 24)
+                try:
+                    audioexport.write(os.path.join(d, f"{tr.idx + 1:02d} {safe}{ext}"), tr.tape.to_array(), e.sr)
+                except Exception as ex:
+                    messagebox.showerror(APP, f"Export failed ({tr.name}):\n{ex}")
+                    return
                 n += 1
         self.flash_status(f"{n} tracks exported to {d}")
 
@@ -1812,8 +1839,7 @@ class App:
             if messagebox.askyesno(APP, f"Export only the A–B section ({fmt_time(e.loc_a)} → {fmt_time(e.loc_b)})?\n"
                                         "Choose No to export the whole tape."):
                 start, end = e.loc_a, e.loc_b
-        p = filedialog.asksaveasfilename(title="Export mixdown", defaultextension=".wav",
-                                         initialfile="mixdown.wav", filetypes=[("WAV 24-bit", "*.wav")])
+        p = self._ask_export_path("Export mixdown", "mixdown")
         if not p:
             return
         dialogs.export_mix_window(self, start, end, p)

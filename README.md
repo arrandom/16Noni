@@ -234,8 +234,14 @@ Right-click a channel number to import a WAV, export the track or erase it.
   recorded audio and the locators stay. *Load settings from a file* also takes the settings
   of any `.16n` session. Your own preferences (accent colour, audio device, shortcuts…) are
   not part of presets: they are kept per user anyway.
-- Export mixdown: 24-bit stereo WAV with tape character and inserts (whole tape or A–B only).
-- Export stems: one 24-bit WAV per recorded track (raw audio, no inserts).
+- Export mixdown: stereo, with tape character and inserts (whole tape or A–B only), as
+  **WAV 24-bit**, **FLAC 24-bit** (lossless, about half the size) or **MP3 320 kbps** (to send
+  a demo). Pick the type in the save dialog; the last one used comes first next time. MP3
+  only exists up to 48 kHz: a session at 88.2/96 kHz is resampled for it.
+- Export a single track (right-click its number): the same three formats.
+- Export stems (File → Export all tracks): one file per recorded track (raw audio, no
+  inserts), WAV or FLAC 24-bit. Not MP3: its encoder adds a little silence at the start,
+  and stems must stay aligned.
 
 ## Code
 | Folder | What is in it |
@@ -264,7 +270,8 @@ Right-click a channel number to import a WAV, export the track or erase it.
 | `plugintrust.py` | Which plug-in files a session may load without asking |
 | `latency.py` | Round-trip measurement through a loopback cable |
 | `fx.py`, `plugindb.py`, `vst3info.py` | Built-in effects, VST3 loading and the plug-in list |
-| `wavio.py`, `metronome.py`, `desktop.py`, `midi.py` | WAV files, click sounds, desktop audio, MIDI input |
+| `wavio.py`, `audioexport.py` | WAV files; exports as WAV, FLAC or MP3 |
+| `metronome.py`, `desktop.py`, `midi.py` | Click sounds, desktop audio, MIDI input |
 
 ## Contributing
 Bug reports and ideas are welcome in [Issues](https://github.com/arrandom/16Noni/issues);
