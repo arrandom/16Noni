@@ -77,7 +77,8 @@ class Autosaver:
         """True when a track's audio differs from what the recovery folder holds."""
         for tr in engine.tracks:
             want = tr.tape.version if tr.tape.length > 0 else None
-            if self._written.get(tr.idx) != want:
+            orig = tr.frozen["tape"].version if tr.frozen is not None else None
+            if self._written.get(tr.idx) != want or self._written.get(f"{tr.idx}o") != orig:
                 return True
         return False
 
@@ -102,6 +103,14 @@ class Autosaver:
             else:
                 td["file"] = None
                 versions[tr.idx] = None
+            td["frozen"], versions[f"{tr.idx}o"] = None, None
+            if tr.frozen is not None:       # a frozen track: its audio from before, too
+                orig = tr.frozen["tape"]
+                name = f"{tr.idx + 1:02d} original.wav"
+                td["frozen"] = session.frozen_doc(tr, "Tracks/" + name)
+                versions[f"{tr.idx}o"] = orig.version
+                if self._written.get(f"{tr.idx}o") != orig.version:
+                    audio[name] = (orig, orig.length, orig.stereo)
         self.last = time.monotonic()
         self._thread = threading.Thread(target=self._write, args=(doc, audio, versions, engine.sr),
                                         name="autosave", daemon=True)
@@ -116,6 +125,7 @@ class Autosaver:
                 _replace(os.path.join(tracks, name),
                          lambda p, tape=tape, n=n, stereo=stereo: write_tape(p, tape, n, stereo, sr))
             keep = {td["file"][len("Tracks/"):] for td in doc["tracks"] if td["file"]}
+            keep |= {td["frozen"]["file"][len("Tracks/"):] for td in doc["tracks"] if td["frozen"]}
             for fn in os.listdir(tracks):
                 if fn not in keep:
                     try:

@@ -40,6 +40,27 @@ class Broken:
         pass
 
 
+
+class FakeEcho:
+    """One echo `delay` samples later at half level: the sound goes on after the input ends."""
+    reported_latency_samples = 0
+
+    def __init__(self, delay, side=None):
+        self.delay, self.side, self.buf = delay, side, None
+
+    def process(self, x, sr, reset=False):
+        if self.buf is None:
+            self.buf = np.zeros((x.shape[0], self.delay), F32)
+        y = np.concatenate([self.buf, x], axis=1)
+        self.buf = y[:, -self.delay:]
+        out = x + 0.5 * y[:, :x.shape[1]]
+        if self.side is not None:           # echo on one side only: a stereo result
+            out[1 - self.side] = x[1 - self.side]
+        return out
+
+    def reset(self):
+        self.buf = None
+
 def fake_slot(plugin, name="Fake"):
     return fx.FxSlot("vst3", name, plugin, path="fake.vst3")
 
@@ -351,6 +372,138 @@ class PrerollPunchTest(unittest.TestCase):
         e = self.engine(bars=2)
         e.bpm = 120.0
         self.assertEqual(e.preroll_samples(), 4 * SR)   # 2 bars of 4 beats at 120 BPM: 4 s
+
+
+
+class FreezeTest(unittest.TestCase):
+    def engine(self, pan=0.0, stereo=False, chain=None):
+        e = quiet_engine()
+        tr = e.tracks[2]
+        x = sine(330, 6 * N)
+        # after some silence: live PDC skips the first samples of a delaying chain when the
+        # tape starts (they are read ahead); the comparison is about the freeze, not that
+        tr.tape.write(200, np.stack([x, 0.5 * x]) if stereo else x)
+        tr.pan = pan
+        tr.fx[0] = fake_slot(FakeEcho(3 * N + 17))
+        tr.fx[1] = fake_slot(FakeDelay(100))
+        for i, s in enumerate(chain or []):
+            tr.fx[i] = s
+        return e, tr
+
+    def heard(self, e, blocks=16):
+        e.locate(0)
+        e.play()
+        out = run(e, blocks)
+        e.stop()
+        e.reset_fx()
+        return out
+
+    def check_sounds_the_same(self, **kw):
+        e, tr = self.engine(**kw)
+        before = self.heard(e)
+        self.assertTrue(e.freeze_track(2))
+        self.assertIsNotNone(tr.frozen)
+        self.assertEqual(tr.pan, 0.0)
+        self.assertTrue(all(s.bypass for s in tr.fx if s is not None))
+        self.assertEqual(e.chain_latency(tr.fx), 0)
+        np.testing.assert_allclose(self.heard(e), before, atol=2e-6)
+        return e, tr
+
+    def test_mono_centre_stays_mono_and_sounds_the_same(self):
+        e, tr = self.check_sounds_the_same()
+        self.assertFalse(tr.tape.stereo)
+        self.assertGreater(tr.tape.length, 200 + 6 * N + 3 * N)         # the echo tail is printed
+
+    def test_panned_mono_becomes_stereo_and_sounds_the_same(self):
+        e, tr = self.check_sounds_the_same(pan=-0.6)
+        self.assertTrue(tr.tape.stereo)
+
+    def test_stereo_track_sounds_the_same(self):
+        self.check_sounds_the_same(stereo=True, pan=0.3)
+
+    def test_stereo_effect_makes_a_stereo_track(self):
+        e, tr = self.check_sounds_the_same(chain=[fake_slot(FakeEcho(500, side=0))])
+        self.assertTrue(tr.tape.stereo)
+
+    def test_tail_stops_once_it_has_died_away(self):
+        e, tr = self.engine()
+        e.freeze_track(2)
+        self.assertLess(tr.tape.length, 200 + 6 * N + 2 * (3 * N + 17) + 100 + e.sr)
+
+    def test_unfreeze_brings_back_audio_pan_and_inserts_as_they_were(self):
+        e, tr = self.engine(pan=0.4)
+        tr.fx[2] = fake_slot(FakeDelay(5))
+        tr.fx[2].bypass = True                 # was already off: stays off
+        original = tr.tape
+        before = self.heard(e)
+        e.freeze_track(2)
+        self.assertTrue(e.unfreeze_track(2))
+        self.assertIs(tr.tape, original)
+        self.assertIsNone(tr.frozen)
+        self.assertEqual(tr.pan, 0.4)
+        self.assertEqual([s.bypass for s in tr.fx[:3]], [False, False, True])
+        np.testing.assert_allclose(self.heard(e), before, atol=1e-6)
+        self.assertFalse(e.unfreeze_track(2))
+
+    def test_frozen_track_cannot_be_frozen_again_or_record(self):
+        e, tr = self.engine()
+        tr.armed = True
+        e.freeze_track(2)
+        self.assertFalse(tr.armed)
+        printed = tr.tape.to_array().copy()
+        for s in tr.fx:                      # even with its inserts on again, no second print
+            if s is not None:
+                s.bypass = False
+        self.assertFalse(e.freeze_track(2))
+        np.testing.assert_array_equal(tr.tape.to_array(), printed)
+
+    def test_frozen_track_lookup(self):
+        e, tr = self.engine()
+        self.assertIsNone(e.frozen_track(tr.fx))
+        e.freeze_track(2)
+        self.assertIs(e.frozen_track(tr.fx), tr)
+        self.assertIs(e.frozen_track(tr.fx[1]), tr)
+        self.assertIsNone(e.frozen_track(e.tracks[0].fx))
+        self.assertIsNone(e.frozen_track(None))
+
+    def test_freeze_clears_the_take_undo(self):
+        e, tr = self.engine()
+        e.undo = [(2, 0, np.zeros(10, F32))]
+        e.freeze_track(2)
+        self.assertFalse(e.undo_last_take())
+
+    def test_erase_unfreezes(self):
+        e, tr = self.engine()
+        e.freeze_track(2)
+        e.clear_track(2)
+        self.assertIsNone(tr.frozen)
+        self.assertEqual(tr.tape.length, 0)
+        self.assertFalse(any(s.bypass for s in tr.fx if s is not None))
+
+    def test_a_preset_gives_the_original_audio_back(self):
+        e, tr = self.engine()
+        original = tr.tape
+        e.freeze_track(2)
+        e.install(e.new_tracks(), [None] * fx.MAX_SLOTS, {}, keep_audio=True)
+        self.assertIs(e.tracks[2].tape, original)
+        self.assertIsNone(e.tracks[2].frozen)
+
+    def test_nothing_to_print(self):
+        e, tr = self.engine()
+        for s in tr.fx:
+            if s is not None:
+                s.bypass = True
+        self.assertFalse(e.freeze_track(2))
+        self.assertFalse(e.freeze_track(5))                              # empty track
+
+    def test_cancel_changes_nothing(self):
+        e, tr = self.engine()
+        audio = tr.tape
+        self.assertFalse(e.freeze_track(2, cancel=lambda: True))
+        self.assertIs(tr.tape, audio)
+        self.assertIsNone(tr.frozen)
+        self.assertFalse(any(s.bypass for s in tr.fx if s is not None))
+        self.assertFalse(e.rendering)
 
 
 class MixerTest(unittest.TestCase):

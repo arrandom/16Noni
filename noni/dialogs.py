@@ -129,25 +129,57 @@ def fx_window(app, owner, s):
     Btn(bf, "Close", lambda: (app.fx_windows.pop(id(s), None), win.destroy())).pack(side="left", padx=4)
 
 
-def export_mix_window(app, start, end, p):
-    """Renders the mixdown on a worker thread behind a progress bar, then writes it to p."""
-    e = app.engine
-    app.mt.close_editor()
+def confirm_dialog(app, text, ok_label, dont_ask_label="Don't show this again"):
+    """A question with OK / Cancel and a "don't show this again" box. Returns
+    (ok, dont_ask); dont_ask is only True when the box was ticked and OK pressed."""
     win = tk.Toplevel(app.root, bg=C["panel"])
-    win.title("Exporting…")
+    win.title(APP)
     win.transient(app.root)
     win.resizable(False, False)
-    tk.Label(win, text="Bouncing the mix (with tape character and inserts)…", bg=C["panel"], fg=C["text"]).pack(padx=20, pady=(16, 6))
+    res = {"ok": False}
+    tk.Label(win, text=text, bg=C["panel"], fg=C["text"], justify="left", font=(FONT, 9),
+             wraplength=int(420 * theme.UI)).pack(padx=18, pady=(16, 10), anchor="w")
+    dont = tk.BooleanVar(value=False)
+    tk.Checkbutton(win, text=dont_ask_label, variable=dont, bg=C["panel"], fg=C["text"], selectcolor=C["black"],
+                   activebackground=C["panel"], activeforeground=C["text"], font=(FONT, 9)).pack(padx=14, anchor="w")
+    bf = tk.Frame(win, bg=C["panel"])
+    bf.pack(padx=18, pady=(12, 14), anchor="e")
+
+    def close(ok):
+        res["ok"] = ok
+        win.destroy()
+    Btn(bf, ok_label, lambda: close(True)).pack(side="left", padx=(0, 6))
+    Btn(bf, "Cancel", lambda: close(False)).pack(side="left")
+    win.bind("<Return>", lambda e: close(True))
+    win.bind("<Escape>", lambda e: close(False))
+    win.protocol("WM_DELETE_WINDOW", lambda: close(False))
+    win.update_idletasks()
+    x = app.root.winfo_rootx() + (app.root.winfo_width() - win.winfo_width()) // 2
+    y = app.root.winfo_rooty() + (app.root.winfo_height() - win.winfo_height()) // 3
+    win.geometry(f"+{max(0, x)}+{max(0, y)}")
+    win.grab_set()
+    win.focus_set()
+    app.root.wait_window(win)
+    return res["ok"], res["ok"] and bool(dont.get())
+
+
+def progress_window(app, title, text, job, done):
+    """Runs job(progress, cancel) on a worker thread behind a progress bar (closing the
+    window cancels it), then done(result, error) back on the UI thread."""
+    app.mt.close_editor()
+    win = tk.Toplevel(app.root, bg=C["panel"])
+    win.title(title)
+    win.transient(app.root)
+    win.resizable(False, False)
+    tk.Label(win, text=text, bg=C["panel"], fg=C["text"]).pack(padx=20, pady=(16, 6))
     bar = ttk.Progressbar(win, length=int(320 * theme.UI), maximum=1.0, style="N.Horizontal.TProgressbar")
     bar.pack(padx=20, pady=(0, 16))
-    st = {"p": 0.0, "done": False, "err": None, "cancel": False}
+    st = {"p": 0.0, "done": False, "err": None, "cancel": False, "result": None}
     win.protocol("WM_DELETE_WINDOW", lambda: st.update(cancel=True))
 
     def work():
         try:
-            out = e.render_mix(start, end, progress=lambda f: st.update(p=f), cancel=lambda: st["cancel"])
-            if out is not None:
-                audioexport.write(p, out, e.sr)   # WAV, FLAC or MP3, by its extension
+            st["result"] = job(lambda f: st.update(p=f), lambda: st["cancel"])
         except Exception as ex:
             st["err"] = ex
         st["done"] = True
@@ -158,14 +190,30 @@ def export_mix_window(app, start, end, p):
         bar["value"] = st["p"]
         if st["done"]:
             win.destroy()
-            if st["err"]:
-                messagebox.showerror(APP, f"Export failed:\n{st['err']}")
-            elif not st["cancel"]:
-                app.flash_status(f"Mixdown exported: {p}")
+            done(None if st["cancel"] else st["result"], st["err"])
         else:
             app.root.after(80, poll)
 
     poll()
+
+
+def export_mix_window(app, start, end, p):
+    """Renders the mixdown behind a progress bar, then writes it to p."""
+    e = app.engine
+
+    def job(progress, cancel):
+        out = e.render_mix(start, end, progress=progress, cancel=cancel)
+        if out is not None:
+            audioexport.write(p, out, e.sr)   # WAV, FLAC or MP3, by its extension
+        return out is not None
+
+    def done(ok, err):
+        if err:
+            messagebox.showerror(APP, f"Export failed:\n{err}")
+        elif ok:
+            app.flash_status(f"Mixdown exported: {p}")
+
+    progress_window(app, "Exporting…", "Bouncing the mix (with tape character and inserts)…", job, done)
 
 
 def audio_dialog(app):

@@ -66,6 +66,28 @@ class AutosaveTest(TempDirCase):
         for k in ("sat", "bpm", "tape_bypass", "loc_a", "loc_b"):
             self.assertEqual(getattr(f, k), getattr(e, k), k)
 
+    def test_frozen_track_is_recovered_with_its_original(self):
+        e = engine_with_audio()
+        tr = e.tracks[0]
+        original = tr.tape
+        printed = TapeTrack()
+        printed.write(0, np.full(5000, 0.1, F32))
+        tr.frozen = dict(tape=original, pan=0.3, bypass=[None] * 4)
+        tr.tape = printed
+        self.save(e)
+        self.assertFalse(self.a.audio_changed(e))
+        self.assertIn("01 original.wav", os.listdir(os.path.join(self.a.folder, "Tracks")))
+        f = Engine()
+        f.sr = SR
+        self.assertEqual(f.load_session(self.a.doc_path), [])
+        np.testing.assert_array_equal(f.tracks[0].tape.to_array(), printed.to_array())
+        np.testing.assert_array_equal(f.tracks[0].frozen["tape"].to_array(), original.to_array())
+        self.assertEqual(f.tracks[0].frozen["pan"], 0.3)
+        tr.tape, tr.frozen = original, None          # unfrozen: changed, and the file goes
+        self.assertTrue(self.a.audio_changed(e))
+        self.save(e)
+        self.assertNotIn("01 original.wav", os.listdir(os.path.join(self.a.folder, "Tracks")))
+
     def test_only_changed_tracks_are_written_again(self):
         e = engine_with_audio()
         self.save(e)

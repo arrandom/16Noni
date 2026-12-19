@@ -55,6 +55,7 @@ class Track:
         self.fx = [None] * fxmod.MAX_SLOTS
         self.pre = [None] * PRE_SLOTS    # pre-record inserts: printed on the tape (amp sims...)
         self.fx_quiet = 0.0              # seconds the insert chain has been silent (auto-bypass)
+        self.frozen = None               # frozen (see Engine.freeze_track): the original tape, pan, bypass states
         self.peak = 0.0
 
     @property
@@ -423,6 +424,111 @@ class Engine:
             self.undo = []
         self.dirty = True
         return True
+
+    # ------------------------------------------------------------------ freeze
+    BOUNCE_BLOCK = 4096
+    BOUNCE_TAIL_MAX = 30.0    # seconds of effect tail kept after the audio, at most
+    BOUNCE_QUIET = 1e-5       # -100 dB: below this for half a second, the tail is over
+
+    def frozen_track(self, what):
+        """The frozen track whose inserts these are (an insert chain, or one insert), or None."""
+        for tr in self.tracks:
+            if tr.frozen is not None and (what is tr.fx or any(what is s for s in tr.fx if s is not None)):
+                return tr
+        return None
+
+    def freeze_track(self, k, progress=None, cancel=None):
+        """Freezes a track to free the CPU its inserts use: it plays its audio as printed
+        through its active inserts (pan included; fader and tape character not, as those
+        still apply on playback), the pan goes to the centre and the inserts are bypassed.
+        The original audio is kept: unfreeze_track brings everything back. While frozen the
+        inserts cannot be changed and the track cannot record, so a track never sounds like
+        more than its own audio through at most MAX_SLOTS inserts. Rendered offline, effect
+        tails included. Returns False if there was nothing to print or it was cancelled."""
+        tr = self.tracks[k]
+        if tr.frozen is not None or tr.tape.length == 0 or not self.fx_active(tr.fx):
+            return False
+        self.stop()
+        self.rendering = True
+        self.reset_fx()
+        try:
+            y = self._render_track(tr, progress, cancel)
+        finally:
+            self.reset_fx()
+            self.rendering = False
+        if y is None:
+            return False
+        printed = TapeTrack()
+        printed.write(0, y)
+        with self.lock:
+            tr.frozen = dict(tape=tr.tape, pan=tr.pan, bypass=[None if s is None else s.bypass for s in tr.fx])
+            tr.tape = printed
+            tr.pan = 0.0
+            tr.armed = False
+            for s in tr.fx:
+                if s is not None:
+                    s.bypass = True
+            self.undo = []          # earlier takes are inside the printed audio now
+        self.dirty = True
+        return True
+
+    def unfreeze_track(self, k):
+        """Gives a frozen track back its original audio, pan and inserts."""
+        tr = self.tracks[k]
+        f = tr.frozen
+        if f is None:
+            return False
+        self.stop()
+        with self.lock:
+            tr.tape, tr.pan, tr.frozen = f["tape"], f["pan"], None
+            for s, bypass in zip(tr.fx, f["bypass"]):
+                if s is not None and bypass is not None:
+                    s.bypass = bypass
+                    s.error = None
+            self.undo = []
+        self.dirty = True
+        return True
+
+    def _render_track(self, tr, progress=None, cancel=None):
+        """The track through its inserts, as playback feeds them (panned), the inserts'
+        delay taken out, the tail kept until it dies away. (n,) for a mono result, else (2, n)."""
+        n, sr, block = tr.tape.length, self.sr, self.BOUNCE_BLOCK
+        lat = self.chain_latency(tr.fx)
+        a = (tr.pan + 1.0) * math.pi / 4
+        stereo = tr.tape.stereo
+        gl = F32(1.0 if tr.pan <= 0 else 1.0 - tr.pan)
+        gr = F32(1.0 if tr.pan >= 0 else 1.0 + tr.pan)
+        need = n + lat
+        limit = need + int(self.BOUNCE_TAIL_MAX * sr)
+        quiet_for = int(0.5 * sr)
+        outs, pos, quiet = [], 0, 0
+        while True:
+            if cancel is not None and cancel():
+                return None
+            sig = tr.tape.read(pos, block)        # zeros past the end: the tail rings out
+            if stereo:
+                x = np.stack([sig[0] * gl, sig[1] * gr])
+            else:
+                x = np.stack([sig * F32(math.cos(a)), sig * F32(math.sin(a))])
+            y = self._run_fx(tr.fx, x)
+            if y.shape[0] == 1:
+                y = np.vstack([y, y])
+            outs.append(y[:2])
+            pos += block
+            if pos >= need:
+                quiet = quiet + block if float(np.abs(y).max()) < self.BOUNCE_QUIET else 0
+                if quiet >= quiet_for or pos >= limit:
+                    break
+            if progress is not None:
+                progress(min(1.0, pos / need))
+        out = np.concatenate(outs, axis=1)[:, lat:]
+        loud = np.flatnonzero(np.abs(out).max(axis=0) >= self.BOUNCE_QUIET)
+        out = np.ascontiguousarray(out[:, :max(n, loud[-1] + 1 if loud.size else 0)], dtype=F32)
+        if np.array_equal(out[0], out[1]):
+            # the same on both sides: a mono track, which playback (centre pan) sends to
+            # each side at cos(pi/4); give that back so the level stays the same
+            return out[0] * F32(math.sqrt(2.0))
+        return out
 
     def content_seconds(self):
         n = max((t.tape.length for t in self.tracks), default=0)
@@ -905,9 +1011,10 @@ class Engine:
         or a preset being loaded). keep_audio: the tracks keep the tape they had."""
         self.stop()
         with self.lock:
-            if keep_audio:
+            if keep_audio:      # a preset: frozen tracks get their original audio back
                 for new, old in zip(tracks, self.tracks):
-                    new.tape, new.var = old.tape, old.var
+                    new.tape = old.tape if old.frozen is None else old.frozen["tape"]
+                    new.var = old.var
             self.tracks = tracks
             self.master_fx = master_fx
             for k, v in values.get("tape", {}).items():
@@ -932,6 +1039,8 @@ class Engine:
         self.dirty = True
 
     def clear_track(self, k):
+        """Erases a track's audio (a frozen track: both versions, and it is no longer frozen)."""
+        self.unfreeze_track(k)
         with self.lock:
             self.tracks[k].tape.clear()
         self.dirty = True

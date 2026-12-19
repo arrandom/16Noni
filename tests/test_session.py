@@ -145,6 +145,62 @@ class SaveLoadTest(TempDirCase):
         self.assertFalse(e.tape_bypass)                        # a new session starts with the tape on
 
 
+class FrozenTrackTest(TempDirCase):
+    @needs_pedalboard
+    def test_frozen_track_round_trip_then_unfreeze(self):
+        e = engine_with_content()
+        e.tracks[0].fx[0] = fx.make_builtin("Reverb")
+        e.tracks[0].fx[1] = fx.make_builtin("Chorus")
+        e.tracks[0].fx[1].bypass = True
+        e.tracks[0].pan = -0.5
+        original = e.tracks[0].tape.to_array().copy()
+        self.assertTrue(e.freeze_track(0))
+        printed = e.tracks[0].tape.to_array().copy()
+        p = self.path("Song.16n")
+        e.save_session(p)
+        self.assertEqual(sorted(os.listdir(self.path("Tracks"))),
+                         ["01 Kick - original.wav", "01 Kick.wav", "03 Keys LR.wav"])
+
+        f = Engine()
+        f.sr = SR
+        self.assertEqual(f.load_session(p), [])
+        tr = f.tracks[0]
+        self.assertIsNotNone(tr.frozen)
+        self.assertEqual((tr.pan, tr.frozen["pan"]), (0.0, -0.5))
+        np.testing.assert_array_equal(tr.tape.to_array(), printed)
+        np.testing.assert_array_equal(tr.frozen["tape"].to_array(), original)
+        self.assertEqual([s.bypass for s in tr.fx[:2]], [True, True])
+        self.assertIsNone(f.tracks[2].frozen)
+
+        self.assertTrue(f.unfreeze_track(0))
+        self.assertEqual([s.bypass for s in tr.fx[:2]], [False, True])
+        np.testing.assert_array_equal(tr.tape.to_array(), original)
+        f.save_session(p)                     # the original's file goes once it is unfrozen
+        self.assertEqual(sorted(os.listdir(self.path("Tracks"))), ["01 Kick.wav", "03 Keys LR.wav"])
+
+    @needs_pedalboard
+    def test_missing_original_keeps_the_printed_track(self):
+        e = engine_with_content()
+        e.tracks[0].fx[0] = fx.make_builtin("Reverb")
+        e.freeze_track(0)
+        p = self.path("Song.16n")
+        e.save_session(p)
+        os.remove(self.path("Tracks", "01 Kick - original.wav"))
+        f = Engine()
+        f.sr = SR
+        warns = f.load_session(p)
+        self.assertEqual(len(warns), 1)
+        self.assertIsNone(f.tracks[0].frozen)
+        self.assertGreater(f.tracks[0].tape.length, 0)
+
+    def test_presets_do_not_carry_frozen_state(self):
+        e = engine_with_content()
+        e.tracks[0].frozen = dict(tape=e.tracks[0].tape, pan=0.0, bypass=[None] * fx.MAX_SLOTS)
+        e.save_preset(self.path("p.16np"))
+        with open(self.path("p.16np"), encoding="utf-8") as f:
+            self.assertNotIn("frozen", json.load(f)["tracks"][0])
+
+
 class PresetTest(TempDirCase):
     def test_preset_has_no_audio_and_no_locators(self):
         e = engine_with_content()
