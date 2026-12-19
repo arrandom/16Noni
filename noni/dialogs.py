@@ -129,9 +129,10 @@ def fx_window(app, owner, s):
     Btn(bf, "Close", lambda: (app.fx_windows.pop(id(s), None), win.destroy())).pack(side="left", padx=4)
 
 
-def confirm_dialog(app, text, ok_label, dont_ask_label="Don't show this again"):
-    """A question with OK / Cancel and a "don't show this again" box. Returns
-    (ok, dont_ask); dont_ask is only True when the box was ticked and OK pressed."""
+def confirm_dialog(app, text, ok_label, dont_ask_label="Don't show this again", cancel_label="Cancel"):
+    """A question in the app's style, with OK / Cancel and (unless dont_ask_label is None) a
+    "don't show this again" box. Returns (ok, dont_ask); dont_ask is only True when the box
+    was ticked and OK pressed."""
     win = tk.Toplevel(app.root, bg=C["panel"])
     win.title(APP)
     win.transient(app.root)
@@ -140,8 +141,9 @@ def confirm_dialog(app, text, ok_label, dont_ask_label="Don't show this again"):
     tk.Label(win, text=text, bg=C["panel"], fg=C["text"], justify="left", font=(FONT, 9),
              wraplength=int(420 * theme.UI)).pack(padx=18, pady=(16, 10), anchor="w")
     dont = tk.BooleanVar(value=False)
-    tk.Checkbutton(win, text=dont_ask_label, variable=dont, bg=C["panel"], fg=C["text"], selectcolor=C["black"],
-                   activebackground=C["panel"], activeforeground=C["text"], font=(FONT, 9)).pack(padx=14, anchor="w")
+    if dont_ask_label:
+        tk.Checkbutton(win, text=dont_ask_label, variable=dont, bg=C["panel"], fg=C["text"], selectcolor=C["black"],
+                       activebackground=C["panel"], activeforeground=C["text"], font=(FONT, 9)).pack(padx=14, anchor="w")
     bf = tk.Frame(win, bg=C["panel"])
     bf.pack(padx=18, pady=(12, 14), anchor="e")
 
@@ -149,7 +151,7 @@ def confirm_dialog(app, text, ok_label, dont_ask_label="Don't show this again"):
         res["ok"] = ok
         win.destroy()
     Btn(bf, ok_label, lambda: close(True)).pack(side="left", padx=(0, 6))
-    Btn(bf, "Cancel", lambda: close(False)).pack(side="left")
+    Btn(bf, cancel_label, lambda: close(False)).pack(side="left")
     win.bind("<Return>", lambda e: close(True))
     win.bind("<Escape>", lambda e: close(False))
     win.protocol("WM_DELETE_WINDOW", lambda: close(False))
@@ -430,29 +432,118 @@ def measure_dialog(app):
     Btn(bf, "Close", win.destroy).pack(side="left", padx=4)
 
 
+def help_sections(keymap):
+    """Help → Controls and shortcuts: (heading, note, rows) per section; a row is
+    (left, right), left empty for a plain paragraph. Keys are the user's own."""
+    keys = [(" / ".join(key_label(k) for k in keymap.get(a)), lab) for a, lab, _d in SHORTCUTS if keymap.get(a)]
+    keys.append(("", "Record while playing: punch in / punch out. Rewind / fast forward: press again to stop."))
+    return [
+        ("Shortcuts", "Options → Keyboard shortcuts… to change them", keys),
+        ("Recording", "", [
+            ("1", "Pick the channel's input (In 1, In 2, In 1+2…)"),
+            ("2", "Press the channel's ● REC to arm it"),
+            ("3", "Press ● in the transport: it records over the tape (destructive)"),
+            ("PRE-ROLL", "The tape starts 1 or 2 bars early, with a count-in click (Options)"),
+            ("PUNCH A–B", "Records only between the A and B locators"),
+            ("UNDO TAKE", "Brings back what the last take recorded over")]),
+        ("Inserts", "", [
+            ("", "Four slots per track and on the master. Click an empty slot to add an effect, click a "
+                 "full one to edit it. Drag a slot to move it (onto an empty slot of another track: a "
+                 "copy). Right-click for bypass, copy, paste, remove. Plug-in latency is compensated "
+                 "automatically."),
+            ("Freeze", "Right-click a channel number → Freeze: the inserts are printed onto the track and "
+                       "switched off to save CPU. Unfreeze brings everything back.")]),
+        ("Tape character", "", [
+            ("", "Saturation, wow, flutter, hiss, age, damage and varispeed, on the mix or on every track "
+                 "(APPLIED ON). BYPASS switches it off.")]),
+        ("Monitor", "", [
+            ("Auto", "Input while stopped or recording, tape while playing"),
+            ("Input / Tape", "Always the input / always the tape"),
+            ("Direct", "Zero-latency monitoring through your interface's direct monitor knob; "
+                       "16Nøni never plays the input back")]),
+        ("Knobs and faders", "", [
+            ("Knobs", "Drag up/down (Shift = fine), mouse wheel, double-click = default"),
+            ("Faders", "Double-click = 0 dB")]),
+        ("Tracks and files", "", [
+            ("Track menu", "Right-click a channel number: rename, import, export, freeze, erase"),
+            ("Export", "File → Export mixdown as WAV, FLAC or MP3; all tracks (stems) as WAV or FLAC"),
+            ("Autosave", "Unsaved changes are kept in a recovery copy, offered again after a crash")]),
+    ]
+
+
 def help_text(keymap):
-    """The Help → Controls and shortcuts text, with the user's own keys."""
-    keys = "".join(f"  {' / '.join(key_label(k) for k in keymap.get(a))}  {lab}\n"
-                   for a, lab, _d in SHORTCUTS if keymap.get(a))
-    return (
-        f"{APP} {VERSION}, free software under the GNU GPL v3.\n\n"
-        "SHORTCUTS (Options → Keyboard shortcuts to change them)\n" + keys + "\n"
-        "  Record while playing: punch in / punch out. Rewind / fast forward: press again to stop.\n\n"
-        "RECORDING\n"
-        "  1. Pick the channel's input (In 1, In 2, In 1+2…)\n"
-        "  2. Press the channel's ● REC to arm it\n"
-        "  3. Press ● in the transport: it records over the tape (destructive)\n\n"
-        "INSERTS\n"
-        "  Four slots per track and on the master. Click an empty slot to add an\n"
-        "  effect, click a full one to edit it. Drag a slot to move it (onto an\n"
-        "  empty slot of another track: a copy). Right-click for bypass, copy,\n"
-        "  paste, remove.\n"
-        "  Plug-in latency is compensated automatically.\n\n"
-        "MONITOR\n"
-        "  Auto: input while stopped or recording, tape while playing\n"
-        "  Direct: zero-latency monitoring through your interface's direct\n"
-        "  monitor knob; 16Nøni never plays the input back\n\n"
-        "KNOBS\n"
-        "  Drag up/down (Shift = fine), mouse wheel, double-click = default\n"
-        "  Double-click a fader = 0 dB\n\n"
-        "Right-click a channel number to import, export or erase the track.")
+    """The same help as plain text."""
+    out = [f"{APP} {VERSION}, free software under the GNU GPL v3.", ""]
+    for head, note, rows in help_sections(keymap):
+        out.append(head.upper() + (f" ({note})" if note else ""))
+        out += [f"  {left}  {right}" if left else f"  {right}" for left, right in rows]
+        out.append("")
+    return "\n".join(out).rstrip() + "\n"
+
+
+def help_window(app):
+    """Help → Controls and shortcuts, in the app's own style."""
+    old = getattr(app, "_help_win", None)
+    if old is not None and old.winfo_exists():
+        old.destroy()                       # rebuilt: the keys may have changed since
+    import tkinter.font as tkfont
+    win = app._help_win = tk.Toplevel(app.root, bg=C["panel"])
+    win.title("Controls and shortcuts")
+    win.transient(app.root)
+    u = theme.UI
+    body, bold = tkfont.Font(family=FONT, size=9), tkfont.Font(family=FONT, size=9, weight="bold")
+    sections = help_sections(app.keymap)
+    col = max(bold.measure(left) for _h, _n, rows in sections for left, _r in rows) + int(18 * u)
+    txt = tk.Text(win, bg=C["panel"], fg=C["text"], font=body, relief="flat", bd=0, wrap="word",
+                  padx=int(18 * u), pady=int(10 * u), width=78, cursor="arrow", highlightthickness=0,
+                  insertwidth=0, selectbackground=C["panel2"], selectforeground=C["text"],
+                  spacing1=int(2 * u), spacing3=int(2 * u), tabs=(col,))
+    txt.tag_configure("title", font=(FONT, 15, "bold"), foreground=C["amber"])
+    txt.tag_configure("sub", foreground=C["dim"], spacing3=int(4 * u))
+    txt.tag_configure("head", font=(FONT, 9, "bold"), foreground=C["amber"], spacing1=int(14 * u),
+                      spacing3=int(4 * u))
+    txt.tag_configure("note", foreground=C["dim"], font=(FONT, 8))
+    txt.tag_configure("row", lmargin2=col)
+    txt.tag_configure("key", font=bold)
+    txt.tag_configure("para", foreground=C["text"], spacing1=int(4 * u))
+    txt.insert("end", f"{APP} ", "title")
+    txt.insert("end", f"{VERSION}\n", ("title",))
+    txt.insert("end", "Free software under the GNU GPL v3.\n", "sub")
+    for head, note, rows in sections:
+        txt.insert("end", head.upper(), "head")
+        if note:
+            txt.insert("end", "   " + note, ("head", "note"))
+        txt.insert("end", "\n")
+        for left, right in rows:
+            if left:
+                txt.insert("end", left, ("row", "key"))
+                txt.insert("end", "\t" + right + "\n", "row")
+            else:
+                txt.insert("end", right + "\n", "para")
+    txt.delete("end-1c", "end")
+    txt.configure(state="disabled")
+    bf = tk.Frame(win, bg=C["panel"])
+    bf.pack(side="bottom", fill="x", padx=int(18 * u), pady=(int(4 * u), int(14 * u)))
+    txt.configure(height=1)
+    txt.pack(fill="both", expand=True)
+    Btn(bf, "Close", win.destroy).pack(side="right")
+    win.bind("<Escape>", lambda e: win.destroy())
+    # as tall as the text, up to most of the screen (the wheel scrolls the rest); in pixels,
+    # since a Text's height in lines counts each line with its spacing, not as laid out
+    win.update_idletasks()
+    n = txt.count("1.0", "end", "update", "ypixels")     # "update": lay out all of it first
+    text_h = int(n[0] if isinstance(n, tuple) else n) + 2 * int(10 * u) + int(6 * u)
+    foot = bf.winfo_reqheight() + int(18 * u)
+    w = txt.winfo_reqwidth()
+    h = int(min(text_h + foot, win.winfo_screenheight() * 0.85))
+    x = app.root.winfo_rootx() + (app.root.winfo_width() - w) // 2
+    y = app.root.winfo_rooty() + max(0, (app.root.winfo_height() - h) // 3)
+    win.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
+    win.update()                               # the window at that size, the text laid out in it
+    last = txt.dlineinfo("end-1c")             # all of it shown: trim what is left below it
+    if last is not None:
+        spare = txt.winfo_height() - (last[1] + last[3]) - int(14 * u)
+        if spare > 0:
+            win.geometry(f"{w}x{h - spare}+{max(0, x)}+{max(0, y)}")
+    win.focus_set()
+    return win

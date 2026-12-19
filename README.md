@@ -162,6 +162,13 @@ accent colour while you use them, and the title bar and menus are dark too.
 View → Accent colour changes the accent (amber by default) everywhere, with presets or any
 custom colour.
 
+**Interface size** (View → Interface size): 90% to 175% of the normal size, for text and
+controls alike (on top of Windows' own display scaling). It takes a restart: 16Nøni offers
+to restart at once and reopens the open session (asking to save it first if needed).
+
+**Help → Controls and shortcuts:** the shortcuts (your own, if you changed them) and a short
+guide to recording, inserts and freezing, the tape character, monitoring and files.
+
 **View menu:** the three panels (reels, transport, tape character) sit above the mixer, or
 in a column on the left or the right of it; the faders always fill the mixer's height. In
 both layouts, drag a panel by an empty spot to move it before or after the others.

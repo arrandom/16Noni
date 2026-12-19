@@ -26,6 +26,25 @@ def set_accent_colors(col):
     C["slot"] = mix(col, C["panel"], 0.12)   # filled insert slot: a dark tint of the accent
 
 
+UI_SIZES = (90, 100, 115, 130, 150, 175)   # View → Interface size, in % of the normal size
+
+
+def apply_ui_size(root, percent):
+    """Scales the whole interface by percent (set before any widget is made): fonts are in
+    points, so they follow Tk's scaling, and pixel sizes are multiplied by UI. Returns UI."""
+    import tkinter.font as tkfont
+    base = screen_scale(root)
+    k = percent / 100.0
+    if k != 1.0:
+        root.tk.call("tk", "scaling", float(root.tk.call("tk", "scaling")) * k)
+        for name in tkfont.names(root):        # Tk's own fonts given in pixels (negative sizes)
+            f = tkfont.nametofont(name, root)
+            size = int(f.cget("size"))
+            if size < 0:
+                f.configure(size=min(-1, round(size * k)))
+    return base * k
+
+
 def screen_scale(root):
     """The UI scale for this screen (1.0 at 96 dpi), from Tk's own scaling."""
     try:

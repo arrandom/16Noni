@@ -20,6 +20,22 @@ class HelpTextTest(unittest.TestCase):
         self.assertIn(dialogs.VERSION, text.splitlines()[0])
 
 
+
+class HelpWindowTest(TkCase):
+    def test_window_shows_every_section_and_key_once(self):
+        app = FakeApp(self.root)
+        app.keymap = Keymap()
+        win = dialogs.help_window(app)
+        txt = [w for w in win.winfo_children() if isinstance(w, tk.Text)][0]
+        content = txt.get("1.0", "end")
+        for head, _note, rows in dialogs.help_sections(app.keymap):
+            self.assertIn(head.upper(), content)
+            for left, right in rows:
+                self.assertIn(right, content)
+        again = dialogs.help_window(app)             # opened again: one window, rebuilt
+        self.assertFalse(win.winfo_exists())
+        again.destroy()
+
 class FakeApp:
     """What fx_window needs from the App."""
 
