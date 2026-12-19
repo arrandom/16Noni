@@ -414,7 +414,9 @@ class App:
         self._taps = []
         self._eco_plugins = False
         self._eco_check = None
-        theme.UI = theme.screen_scale(root)
+        size = self.cfg.get("ui_size", 100)
+        self.ui_size = size if size in theme.UI_SIZES else 100
+        theme.UI = theme.apply_ui_size(root, self.ui_size)
         root.title(APP)
         root.configure(bg=C["bg"])
         self._style()
@@ -435,7 +437,7 @@ class App:
         root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
         root.pack_propagate(False)
         self._tick()
-        root.after(700, self._offer_recovery)  # once the window is up
+        root.after(700, self._startup_session)  # once the window is up
 
     # ---------------------------------------------------------------- config
     def _load_cfg(self):
@@ -579,6 +581,12 @@ class App:
         acc.add_separator()
         acc.add_command(label="Custom…", command=self.custom_accent)
         v.add_cascade(label="Accent colour", menu=acc)
+        sz = FlatMenu(v, tearoff=0)
+        self.size_var = tk.IntVar(value=self.ui_size)
+        for pc in theme.UI_SIZES:
+            sz.add_radiobutton(label=f"{pc}%" + (" (normal)" if pc == 100 else ""), value=pc,
+                               variable=self.size_var, command=lambda: self.set_ui_size(self.size_var.get()))
+        v.add_cascade(label="Interface size (text and controls)", menu=sz)
         v.add_separator()
         v.add_command(label="Tip: drag a panel by an empty spot to move it", state="disabled")
         m.add_cascade(label="View", menu=v)
@@ -1985,6 +1993,14 @@ class App:
         if (a.audio_changed(e) and since >= self.AUTOSAVE_AUDIO) or since >= self.AUTOSAVE_SETTINGS:
             a.save(e, self.session_path)
 
+    def _startup_session(self):
+        """After a crash, offers the autosaved copy; after a restart, reopens its session."""
+        p = _start_session_arg()
+        if p is not None and self.autosave.found() is None:
+            self.open_session_file(p)
+        else:
+            self._offer_recovery()
+
     def _offer_recovery(self):
         """After a crash: the autosaved copy of the session that was open, if any."""
         a = self.autosave
@@ -2037,8 +2053,10 @@ class App:
             return
         p = filedialog.askopenfilename(title="Open session",
                                        filetypes=[("16Nøni session", f"*{SESSION_EXT}"), ("All", "*.*")])
-        if not p:
-            return
+        if p:
+            self.open_session_file(p)
+
+    def open_session_file(self, p):
         self._close_all_editors()
         self.root.configure(cursor="watch")
         self.root.update_idletasks()
@@ -2214,7 +2232,7 @@ class App:
         dialogs.measure_dialog(self)
 
     def help(self):
-        messagebox.showinfo(APP, dialogs.help_text(self.keymap))
+        dialogs.help_window(self)
 
     # ------------------------------------------------------------- UI loop
     def _put(self, widget, **kw):
@@ -2330,9 +2348,30 @@ class App:
             winutil.set_topmost(h, ours)
             self.vst_topmost = ours
 
-    def quit(self):
-        if not self._confirm_discard():
+    def set_ui_size(self, pc):
+        """Remembers the interface size; it takes a restart (every widget is sized at start-up)."""
+        if pc == self.ui_size:
             return
+        self.cfg["ui_size"] = pc
+        self.save_cfg()
+        ok, _ = dialogs.confirm_dialog(
+            self, f"Interface size {pc}%: 16Nøni has to restart to apply it.\n\n"
+                  "Restart now? The open session is reopened (you are asked to save it first "
+                  "if it has unsaved changes).", "Restart now", dont_ask_label=None, cancel_label="Later")
+        if ok:
+            self.restart()
+        else:
+            self.flash_status(f"Interface size {pc}%: it applies the next time you open 16Nøni.")
+
+    def restart(self):
+        """Closes 16Nøni (asking to save, as when quitting) and opens it again on the same session."""
+        if self.quit():
+            RESTART["on"], RESTART["session"] = True, self.session_path
+
+    def quit(self):
+        """Closes the app; False if the user chose to stay (unsaved changes, Cancel)."""
+        if not self._confirm_discard():
+            return False
         self.autosave.clear()  # saved, or left unsaved on purpose: nothing to recover
         self._close_all_editors()
         if self.midi_in is not None:
@@ -2345,6 +2384,30 @@ class App:
         except Exception:
             pass
         self.root.destroy()
+        return True
+
+
+RESTART = {"on": False, "session": None}   # set by App.restart, acted on when the app has closed
+
+
+def _relaunch(session):
+    """Starts 16Nøni again (the exe, or Python on this script), on session if there is one."""
+    import subprocess
+    cmd = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
+    if session and os.path.isfile(session):
+        cmd += ["--open", session]
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    subprocess.Popen(cmd, close_fds=True, creationflags=flags)
+
+
+def _start_session_arg():
+    """The session given as --open <path> on the command line (a restart), if any."""
+    a = sys.argv
+    if "--open" in a and a.index("--open") + 1 < len(a):
+        p = a[a.index("--open") + 1]
+        if p.lower().endswith(SESSION_EXT) and os.path.isfile(p):
+            return p
+    return None
 
 
 def _crash_log(text):
@@ -2448,6 +2511,11 @@ def main():
 
     threading.Thread(target=ui, name="ui", daemon=True).start()
     mt.run()  # the main thread hosts plug-in windows until the UI closes
+    if RESTART["on"]:
+        try:
+            _relaunch(RESTART["session"])
+        except Exception:
+            _crash_log(traceback.format_exc())
     os._exit(0)
 
 
